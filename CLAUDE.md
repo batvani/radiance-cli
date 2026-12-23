@@ -24,27 +24,32 @@ change the vision without being told to.
 - `tests/run_cli.py`: runs the real file with a pretend card, fixed RAM and a free port
 
 Run `python3 -m unittest discover tests` after each change. `RADIANCE_BIN=/path/to/radiance` checks the generated
-config with a real binary; a CPU-only build is enough. A new command goes in `parser()`, `COMMANDS`, the docstring,
-the completion script and the README table.
+config with a real binary; a CPU-only build is enough. A new command goes in `parser()`, the docstring, the completion
+script and the README table.
 
 ## How it works
 
 - `setup()` picks the newest local `radiance` image, reads the model with the image's `rad-info`, reads VRAM from
   sysfs, writes `settings.json`, and renders `config.yaml` from it. Code never edits
   the YAML directly. The user may: `take_edits()` compares it with `written` in the settings and keeps the changes.
-- `settings.json` holds facts plus `overrides` (model settings, from `config set`, `edit` and `tune`) and `top` (the other
-  sections, from `edit`). `base_model_cfg()` holds the defaults.
-- `settings.json` describes the active model. `others` in it holds the changed settings of every other model, by path;
-  `use` swaps them. Counts, learned placement and tuning results are in one state folder per model, see `state()`.
+- `settings.json` holds facts (card, image, port, `pool-extra-mib`), `active` (the model's path) and `models`:
+  `{path: {section: {key: value}}}`, only what was changed. `use` keeps every model's changes and moves `active`.
+  Counts, learned placement and tuning results are in one state folder per model, see `state()`.
+- `defaults()` works out every setting, `effective()` puts the changes on top, `render()` writes that as YAML.
+- `change()` is the only way to change a setting, for `config`, `edit`, `tune` and edits of the file itself. Rules about
+  what may be set go there.
+- Nothing goes live unchecked: `check()` gives radiance a separate `candidate.yaml`, `apply()` saves only if it passes.
+- Errors for the user are `raise Problem(...)`, printed by `main()`. `Refused` is a setting that cannot be used,
+  `PoolTooSmall` makes `bring_up()` retry.
 - `leftovers()` lists every place where files build up, for `clear` and `doctor`. A feature that leaves something behind
   adds it there.
 - `connect` only prints settings for the user to paste, for every app in `APPS`. It never writes to another app's files
   (decided on purpose). `strata connect APP` is the reference for the formats.
 - `size_pool()` sizes the pinned RAM for experts that do not fit beside a full context. Its 2400 MiB overhead is an
-  estimate. If radiance says the pool is too small, `start` adds 1 GiB and retries, up to three times.
+  estimate. If radiance says the pool is too small, `bring_up()` adds 1 GiB to `pool-extra-mib` and retries, up to three
+  times. A `host-pool-mib` the user chose is never changed.
 - `edit` opens a copy of the YAML and turns the differences into settings. `parse_yaml()` only reads the layout that
   `render()` writes.
-- `try_check()` runs `radiance --check` before saving or starting, so a refused value never reaches the server.
 - Paths inside the container: `/models` and `/config` (read-only), `/state` (writable).
 - `forget()` calls `/reset_prefix_cache` after `run` and `chat`. It drops the whole server cache, not just that chat.
 

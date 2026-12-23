@@ -53,7 +53,7 @@ If you also have the original `radiance` program installed, the one that comes f
 | `tune` | Try speed settings and keep one only if it is at least 3% faster twice |
 | `learn` | Keep the experts your own prompts use in VRAM |
 | `clear [--yes]` | Go through everything that built up and ask before deleting each: files of models that are gone, temporary folders, stopped containers, old images, and the counts of the model in use |
-| `doctor` | Look for BIOS, driver and memory problems |
+| `doctor` | Look for BIOS, driver and memory problems, such as Resizable BAR, the RAM's XMP profile and the PCIe slot |
 | `--config FILE.yaml [--check]` | The original program, run inside Docker |
 
 Every command has `--help`. The dashboard is at `http://127.0.0.1:8000/`, the OpenAI-compatible API at

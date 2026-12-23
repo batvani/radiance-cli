@@ -3,7 +3,7 @@
 
 FAKE_DIR   folder for its state (box.json, calls.log)
 FAKE_MODE  words: old (image refuses newer keys), upstream (libr2d only), nocard (no kernels), down (daemon off),
-           newcard (kernels for another card), litter (an old container and old images)
+           newcard (kernels for another card), nocheck (the daemon goes off before --check), litter (an old container and old images)
 FAKE_POOL  MiB of host-pool-mib below which the server "fails" to start
 """
 import json, os, re, signal, subprocess, sys
@@ -78,7 +78,9 @@ if a[0] == "run" and "--rm" in a:
     elif rest == ["--help"]:
         print("  --kv-cache-dtype ...")
     else:                                                              # radiance --config ... --check
-        y = open(host("/config/config.yaml")).read()
+        if "nocheck" in MODE:
+            fail("Cannot connect to the Docker daemon. Is the docker daemon running?")
+        y = open(host(rest[1])).read()
         if "old" in MODE:
             for k in ("queue-reserve", "vision-cache-mib"):
                 if k in y:

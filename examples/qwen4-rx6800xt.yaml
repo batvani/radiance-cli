@@ -40,7 +40,7 @@ models:
     # Follow-up questions resume instead of reading the whole chat again
     checkpoint-slots: 32
     checkpoint-dtype: "bf16"
-    prefix-cache-mib: 1024
+    prefix-cache-mib: 1536              # one full 128K chat takes about 1371
     prefix-resume: "nearest"
 
     # Drafting: DFlash2 takes 1, 3 or 7. Here 3 wrote about 88 tok/s, 1 and 7 about 75

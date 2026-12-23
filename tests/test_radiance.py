@@ -45,6 +45,13 @@ class Case(unittest.TestCase):
         with open(self.path(".config/radiance/config.yaml")) as f:
             return f.read()
 
+    def pool(self):
+        return int(self.config().split("host-pool-mib: ")[1].split()[0])
+
+    def settings(self):
+        with open(self.path(".config/radiance/settings.json")) as f:
+            return json.load(f)
+
     def requests(self, path="/v1/chat/completions"):
         try:
             with open(self.dir + "/requests.log") as f:
@@ -65,7 +72,7 @@ class Server(Case):
 
     def test_config_is_local_and_has_the_context(self):
         self.cli("start")
-        self.assertIn("host: 127.0.0.1", self.config())
+        self.assertIn('host: "127.0.0.1"', self.config())
         self.assertIn("max-model-len: 131072", self.config())
         self.assertIn('vision-tower-placement: "vram"', self.config())
 
@@ -89,7 +96,7 @@ class Server(Case):
 
     def test_upstream_image(self):
         self.assertIn("upstream", self.cli("start", FAKE_MODE="upstream"))
-        self.assertIn("kernels: libr2d,spechub,libavx,libgeneric\n", self.config())
+        self.assertIn("kernels: \"libr2d,spechub,libavx,libgeneric\"\n", self.config())
 
     def test_another_kind_of_card_uses_radiances_own_choice(self):
         self.cli("start", FAKE_MODE="newcard")
@@ -123,6 +130,14 @@ class Models(Case):
         self.cli("status")
         self.assertIn("qwen4-35b-test.rad", self.config())
 
+    def test_a_check_that_breaks_off_changes_nothing(self):
+        self.cli("start")
+        self.model("swift-qwen4.rad")
+        before = self.config(), self.settings()
+        self.assertIn("Docker is not running", self.cli("use", "swift", code=1, FAKE_MODE="nocheck"))
+        self.assertEqual((self.config(), self.settings()), before)
+        self.assertEqual(sorted(os.listdir(self.path(".config/radiance"))), ["config.yaml", "settings.json"])
+
     def folder(self, name):
         """The state folder of a model."""
         return next(self.path(".local/state/radiance/") + d for d in os.listdir(self.path(".local/state/radiance")) if d.startswith(name))
@@ -142,13 +157,10 @@ class Models(Case):
         self.assertIn("settings you changed for this model before", self.cli("use", "35b-test"))
         self.assertIn("temp: 0.7", self.config())
         self.assertIn("expert-profile", self.config())
-        self.assertIn("others", self.cli("use", "other", code=1) and self.settings())      # a refused switch loses nothing
+        self.cli("use", "other", code=1)                         # a refused switch loses nothing
+        self.assertEqual(len(self.settings()["models"]), 2)
         self.cli("use", "swift")
         self.assertIn("temp: 0.3", self.config())
-
-    def settings(self):
-        with open(self.path(".config/radiance/settings.json")) as f:
-            return json.load(f)
 
     def test_same_file_name_in_two_folders(self):
         for d in "ab":
@@ -170,20 +182,7 @@ class Models(Case):
         self.assertIn("temp: 0.7", self.config())
         self.assertFalse(os.path.exists(old))
         self.assertTrue(os.path.exists(self.folder("qwen4-35b-test") + "/expert-stats.json"))
-        self.assertEqual(self.settings()["others"], {})
-
-    def test_settings_of_an_earlier_version(self):
-        self.cli("config", "set", "temp=0.7")
-        s = self.settings()
-        del s["others"]
-        with open(self.path(".config/radiance/settings.json"), "w") as f:
-            json.dump(s, f)
-        with open(self.path(".local/state/radiance/expert-stats.json"), "w") as f:
-            f.write("{}")
-        self.cli("start")
-        self.assertIn("temp: 0.7", self.config())
-        self.assertEqual(os.listdir(self.folder("qwen4-35b-test")), ["expert-stats.json"])
-        self.assertEqual(len(os.listdir(self.path(".local/state/radiance"))), 1)
+        self.assertEqual(list(self.settings()["models"]), [self.settings()["active"]])
 
     def test_ambiguous_name(self):
         self.model("qwen4-two.rad")
@@ -236,20 +235,39 @@ class Settings(Case):
             self.cli("config")
             self.assertEqual(self.config(), good)
 
-    def test_a_change_made_before_updating_from_1_4(self):
+    def test_settings_that_cannot_be_read(self):
         self.cli("config")
-        p = self.path(".config/radiance/settings.json")
-        with open(p) as f:
-            s = json.load(f)
-        stats = s["written"].split('expert-stats: "')[1].split('"')[0]
-        del s["written"], s["others"], s["top"]
-        with open(p, "w") as f:
-            json.dump(s, f)
-        self.by_hand(stats, "/state/expert-stats.json")
-        self.by_hand("gpu-headroom-mib: 512", "gpu-headroom-mib: 1024")
-        self.assertIn("in config.yaml: gpu-headroom-mib\n", self.cli("config"))
-        self.assertIn("gpu-headroom-mib: 1024\n", self.config())
-        self.assertIn(stats, self.config())
+        for text in ('{"model": "old.rad"}', "{"):
+            with open(self.path(".config/radiance/settings.json"), "w") as f:
+                f.write(text)
+            self.assertIn("Delete it to set up again", self.cli("config", code=1))
+        os.remove(self.path(".config/radiance/settings.json"))
+        self.assertIn("first run", self.cli("config"))
+
+    def test_the_model_is_not_a_setting(self):
+        self.cli("config")
+        before = self.config()
+        self.assertIn("radiance use", self.cli("config", "set", "model=/models/zzz.rad", code=1))
+        self.assertEqual(self.config(), before)
+
+    def test_a_context_size_that_is_no_number(self):
+        for v in ("128k", "null", "-1"):
+            self.assertIn("whole number", self.cli("config", "set", "max-model-len=" + v, code=1))
+
+    def test_a_chosen_pool_stays(self):
+        self.cli("config", "set", "host-pool-mib=9999")
+        self.cli("use")
+        self.assertEqual(self.pool(), 9999)
+        self.assertIn("You chose host-pool-mib", self.cli("start", code=1, FAKE_POOL="12000"))
+        self.assertEqual(self.pool(), 9999)
+
+    def test_a_retried_pool_follows_the_context(self):
+        self.cli("config")
+        first = self.pool()
+        self.cli("start", FAKE_POOL=str(first + 500))
+        self.assertEqual(self.pool(), first + 1024)
+        self.cli("config", "set", "max-model-len=32768")
+        self.assertLess(self.pool(), first + 1024)
 
     def test_set_reaches_every_section(self):
         self.cli("config", "set", "gpu-headroom-mib=1024", "port=8123", "load-timeout=600s", "temp=0.7")
@@ -545,6 +563,36 @@ class Files(Case):
         for name, data in (("a.dat", b"a\0b"), ("empty.txt", b""), ("fake.docx", b"no")):
             with self.assertRaises(RuntimeError):
                 self.attach(name, data)
+
+
+class Doctor(Case):
+    def test_ram_speed(self):
+        stick = "E: MEMORY_DEVICE_%d_SPEED_MTS=%d\nE: MEMORY_DEVICE_%d_PART_NUMBER=%s\nE: MEMORY_DEVICE_%d_CONFIGURED_SPEED_MTS=%d\n"
+        speed = run_cli.load().ram_speed
+        both = lambda top, name, now: "".join(stick % (n, top, n, name, n, now) for n in (0, 2)) + "E: MEMORY_DEVICE_1_PRESENT=0\n"
+        self.assertEqual(speed(both(3200, "F4-3200C16-16GVK", 3200)), (2, 3200, 3200))
+        self.assertEqual(speed(both(2133, "F4-3600C16-16GVK", 2133)), (2, 2133, 3600))
+        self.assertEqual(speed(both(3200, "unknown", 2133)), (2, 2133, 3200))
+        self.assertEqual(speed(""), (0, 0, 0))
+
+    def test_pcie_links(self):
+        d = self.dir
+        for name, now, top in (("root", 8, 8), ("up", 8, 16), ("down", 16, 16), ("card", 16, 16)):
+            d += "/" + name
+            os.makedirs(d)
+            for k, v in (("current_link_width", "16"), ("current_link_speed", "%.1f GT/s PCIe" % now), ("max_link_speed", "%.1f GT/s PCIe" % top)):
+                with open(d + "/" + k, "w") as f:
+                    f.write(v)
+        self.assertEqual(run_cli.load().pcie_links(d), [(16, 16, 16), (16, 16, 16), (16, 8, 16), (16, 8, 8)])
+
+    def test_says_what_to_do(self):
+        os.makedirs(self.dir + "/bin")
+        with open(self.dir + "/bin/udevadm", "w") as f:
+            f.write("#!/bin/sh\necho MEMORY_DEVICE_0_SPEED_MTS=3200; echo MEMORY_DEVICE_0_CONFIGURED_SPEED_MTS=2133\n")
+        os.chmod(self.dir + "/bin/udevadm", 0o755)
+        out = subprocess.run(["radiance", "doctor"], env=dict(self.env, PATH=self.dir + "/bin:" + self.env["PATH"]), text=True, capture_output=True).stdout
+        for part in ("2133 MT/s but is made for 3200", "XMP", "only one RAM stick", "Above 4G Decoding and Resizable BAR on"):
+            self.assertIn(part, out)
 
 
 class Install(Case):

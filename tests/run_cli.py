@@ -23,7 +23,7 @@ if __name__ == "__main__":
     q.card = lambda: card
     q.meminfo = lambda key: int(31.2 * q.GIB)
     q.gid = lambda name: "105"
-    q.setup.__defaults__ = (None, int(os.environ["FAKE_PORT"]), None)       # a free port instead of 8000
+    q.PORT = int(os.environ["FAKE_PORT"])       # a free port instead of 8000
     try:
         q.main()
     except KeyboardInterrupt:
