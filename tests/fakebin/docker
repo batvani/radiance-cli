@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""A stand-in for `docker`, used only by the tests. It never starts a container.
+
+FAKE_DIR   folder for its state (box.json, calls.log)
+FAKE_MODE  words: old (image refuses newer keys), upstream (libr2d only), nocard (no kernels), down (daemon off),
+           newcard (kernels for another card), litter (an old container and old images)
+FAKE_POOL  MiB of host-pool-mib below which the server "fails" to start
+"""
+import json, os, re, signal, subprocess, sys
+
+a = sys.argv[1:]
+D, MODE = os.environ["FAKE_DIR"], os.environ.get("FAKE_MODE", "").split()
+BOX = D + "/box.json"
+IMAGE = "radiance:test"
+GIB = 1 << 30
+PLANES = {"*": 39.65, "*ple_ngram*": 19.07, "*_exps.*": 15.5, "token_embd.weight": .947}
+
+
+def host(path):
+    """The host side of a path inside the container, following the -v options."""
+    for i, x in enumerate(a):
+        if x == "-v":
+            h, c = a[i + 1].split(":")[:2]
+            if path.startswith(c + "/"):
+                return h + path[len(c):]
+    return path
+
+
+def fail(msg, code=1):
+    print(msg, file=sys.stderr)
+    sys.exit(code)
+
+
+with open(D + "/calls.log", "a") as f:
+    f.write(json.dumps(a) + "\n")
+if "down" in MODE:
+    fail("Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?")
+
+if a[0] == "ps":
+    if "litter" in MODE:
+        print("c0\told_box\tradiance:old\texited\nc1\tbusy\tradiance:old\trunning\nc2\tother\tpostgres:17\texited")
+    sys.exit()
+if a[0] == "images":
+    for i, name in [("i1", IMAGE), ("i1", "radiance:same"), ("i2", "radiance:<none>")] + [("i3", "radiance:old")] * ("litter" in MODE):
+        if "litter" in MODE or name != "radiance:same":
+            print(a[-1].replace("{{.ID}}", i).replace("{{.Repository}}:{{.Tag}}", name).replace("{{.Size}}", "1GB"))
+    sys.exit()
+if a[0] == "rmi" or a[:2] == ["rm", "c0"]:
+    if a[1] == "i2" and "litter" in MODE:
+        fail("image is being used")
+    sys.exit()
+if a[0] == "image":
+    if a[-1] != IMAGE:
+        sys.exit(1)
+    print("2026-12-19T10:00:00Z f7c4aab368ee6f1cb9bd682946888d2c24b2836b")
+    sys.exit()
+
+if a[0] == "run" and "--rm" in a and "--entrypoint" not in a:          # radiance --config FILE
+    print("PASS " + json.dumps(a[a.index(IMAGE) + 1:]))
+    sys.exit()
+
+if a[0] == "run" and "--rm" in a:
+    i = a.index("--entrypoint")
+    program, rest = a[i + 1], a[i + 3:]
+    if program == "rad-info" and rest[0] == "--plugins":
+        lib = "libr2d" if "upstream" in MODE else "libnew" if "newcard" in MODE else "libgfx1030"
+        gone = ", no device code for this card" if "nocard" in MODE else ", built for gfx1030"
+        print("plugins on /x")
+        for i, (n, of) in enumerate([("libavx", ", built for host"), (lib, gone), ("spechub", ", built for gfx1030"),
+                                     ("libgeneric", ", built for gfx1030"), ("libref", ", built for host, a reference implementation")]):
+            print("%4d %-16s 0.1.0    kernels        676 kernel(s), 159 schema(s)%s\n     /k/%s.so" % (i, n, of, n))
+    elif program == "rad-info" and rest[0] == "--planes":
+        other = "other" in os.path.basename(rest[2])                   # not a Qwen4 file
+        if not other or rest[1] == "*":
+            print(4096, int(PLANES[rest[1]] * GIB), "x")
+    elif program == "rad-info":
+        print("  draft.architectures  ['DFlash2DraftModel']\n  vision_config.patch_size  16")
+    elif rest == ["--help"]:
+        print("  --kv-cache-dtype ...")
+    else:                                                              # radiance --config ... --check
+        y = open(host("/config/config.yaml")).read()
+        if "old" in MODE:
+            for k in ("queue-reserve", "vision-cache-mib"):
+                if k in y:
+                    fail("E unknown key " + k)
+        real = os.environ.get("RADIANCE_BIN")
+        if real:
+            sys.exit(subprocess.call([real] + [host(x) for x in rest]))
+        m = re.search(r'kv-cache-dtype: "(.*)"', y)
+        if m.group(1) not in ("bf16", "i8", "i6r", "i4r"):
+            fail("E --kv-cache-dtype: unknown value " + m.group(1))
+    sys.exit()
+
+if a[0] == "run":                                                      # start the server
+    y = open(host("/config/config.yaml")).read()
+    pool = int(re.search(r"host-pool-mib: (\d+)", y).group(1))
+    if pool < int(os.environ.get("FAKE_POOL", 0)):
+        b = {"st": "restarting", "rc": 1, "pid": 0, "log": "E the experts do not fit: raise --host-pool-mib"}
+    else:
+        here = os.path.dirname(os.path.abspath(__file__))
+        p = subprocess.Popen([sys.executable, here + "/../mock_server.py", host("/config/config.yaml")],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        b = {"st": "running", "rc": 0, "pid": p.pid, "log": "serving"}
+    json.dump(b, open(BOX, "w"))
+    print("container-id")
+    sys.exit()
+
+if not os.path.exists(BOX):
+    fail("Error: No such object")
+b = json.load(open(BOX))
+if a[0] == "inspect":
+    print(a[2].replace("{{.State.Status}}", b["st"]).replace("{{.RestartCount}}", str(b["rc"])))
+elif a[0] == "logs":
+    fail(b["log"], 0)
+elif a[0] == "stop" and b["pid"]:
+    try:
+        os.kill(b["pid"], signal.SIGKILL)
+    except OSError:
+        pass
+elif a[0] == "rm":
+    os.remove(BOX)

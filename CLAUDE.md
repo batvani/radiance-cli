@@ -1,0 +1,64 @@
+# Notes for Claude Code
+
+The project is called `radiance-cli`, the command is `radiance`. It is one Python file, standard library only, that drives the radiance inference server through Docker.
+Read TODO.md for open work.
+
+**Follow STRATEGY.md.** Read its Vision section before you plan or change anything, and check each change against its
+last two lines (when a change aligns, when to resist it). If a request goes against it, say so and ask first. Never
+change the vision without being told to.
+
+## Project rules
+
+- Minimal. `chat` is a small tool: paste pictures and files, remember the context, delete it on exit.
+- `run` remembers nothing. No command may store conversations or leave files that pile up.
+- Never keep a full copy of the experts in RAM (`copyless-residents` was tried in `tune` and removed on request).
+- 4-bit models, 128K context, vision tower in VRAM are the defaults.
+- Short, plain English in messages and docs.
+
+## Layout
+
+- `radiance`: the whole tool. Sections are marked `# ---- name`. The docstring is the `--help` text
+- `install.sh`: installs or updates the command and its Tab completion, from the project folder or with curl from GitHub
+- `tests/test_radiance.py`: the tests. `tests/fakebin/docker` and `tests/mock_server.py` stand in for Docker and the server
+- `examples/qwen4-rx6800xt.yaml`: a working Qwen4 setup, kept on purpose as a reference. Do not remove it
+- `tests/run_cli.py`: runs the real file with a pretend card, fixed RAM and a free port
+
+Run `python3 -m unittest discover tests` after each change. `RADIANCE_BIN=/path/to/radiance` checks the generated
+config with a real binary; a CPU-only build is enough. A new command goes in `parser()`, `COMMANDS`, the docstring,
+the completion script and the README table.
+
+## How it works
+
+- `setup()` picks the newest local `radiance` image, reads the model with the image's `rad-info`, reads VRAM from
+  sysfs, writes `settings.json`, and renders `config.yaml` from it. Code never edits
+  the YAML directly. The user may: `take_edits()` compares it with `written` in the settings and keeps the changes.
+- `settings.json` holds facts plus `overrides` (model settings, from `config set`, `edit` and `tune`) and `top` (the other
+  sections, from `edit`). `base_model_cfg()` holds the defaults.
+- `settings.json` describes the active model. `others` in it holds the changed settings of every other model, by path;
+  `use` swaps them. Counts, learned placement and tuning results are in one state folder per model, see `state()`.
+- `leftovers()` lists every place where files build up, for `clear` and `doctor`. A feature that leaves something behind
+  adds it there.
+- `connect` only prints settings for the user to paste, for every app in `APPS`. It never writes to another app's files
+  (decided on purpose). `strata connect APP` is the reference for the formats.
+- `size_pool()` sizes the pinned RAM for experts that do not fit beside a full context. Its 2400 MiB overhead is an
+  estimate. If radiance says the pool is too small, `start` adds 1 GiB and retries, up to three times.
+- `edit` opens a copy of the YAML and turns the differences into settings. `parse_yaml()` only reads the layout that
+  `render()` writes.
+- `try_check()` runs `radiance --check` before saving or starting, so a refused value never reaches the server.
+- Paths inside the container: `/models` and `/config` (read-only), `/state` (writable).
+- `forget()` calls `/reset_prefix_cache` after `run` and `chat`. It drops the whole server cache, not just that chat.
+
+## Facts that cost time to find
+
+- DFlash2 accepts draft depths 1, 3 and 7 only (depth + 1 is a power of two).
+- One speed measurement is noisy: music or a system monitor moved results by about 10%. `tune` therefore measures a
+  winner and the old setting again, one after the other.
+- 8K prefill steps were much slower than 4K on the 6800 XT, so `tune` no longer tries them.
+- Ctrl+V in `chat` is a readline macro that types `@clip@` and triggers completion. It needs GNU readline;
+  Python builds that use libedit get a message instead.
+- `gfx1030` is needed in the image: the published radiance image has no RDNA2 kernels.
+
+## Measured
+
+RX 6800 XT 16 GB, 32 GB of RAM, iq4r-s-v4 with DFlash2, image 2.10.1 (fork commit f7c4aab3):
+ready in 11 s, about 80 to 102 tok/s writing, 2,670 to 2,820 tok/s reading, about 60% of drafts accepted.

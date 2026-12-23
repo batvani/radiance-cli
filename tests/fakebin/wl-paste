@@ -1,0 +1,4 @@
+#!/bin/sh
+# A stand-in for the clipboard: $FAKE_DIR/clip.png if it exists, otherwise empty.
+[ -f "$FAKE_DIR/clip.png" ] || { echo "Nothing is copied" >&2; exit 1; }
+if [ "$1" = --list-types ]; then echo image/png; else cat "$FAKE_DIR/clip.png"; fi

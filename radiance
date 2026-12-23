@@ -1,0 +1,1930 @@
+#!/usr/bin/env python3
+"""radiance -- run the radiance inference server from its Docker image.
+
+Usage: radiance <command> [options]
+
+Server
+  start               start in the background (sets itself up the first time)
+  stop                stop and free the VRAM
+  restart             stop, then start with the current config
+  status              is it running, which model, how much memory
+  logs [-f]           show the log; -f follows it
+  serve               run in this terminal until Ctrl+C
+
+Use
+  run "question"      ask one question, nothing is remembered (--image FILE, --no-think)
+  chat [FILE ...]     chat in the terminal, with pictures and files; deleted when you leave
+  connect [APP]       show the settings to paste into Claude Code, Codex, OpenCode and others
+
+Models
+  list                list .rad files; * marks the active one
+  show [MODEL]        sizes, drafter and vision of a model
+  use [MODEL]         switch model (each keeps its settings), or measure the card again for the current one
+
+Settings
+  config              print the current config
+  config set K=V ...  change settings; bad values are refused
+  config unset K ...  go back to the default for a setting
+  config reset        drop every changed setting, including what tune found
+  config keys         every setting radiance knows
+  edit                open the config in your text editor; it is checked when you close it
+
+Speed and problems
+  bench               measure decode and prefill speed
+  tune                test speed settings on this card and keep the winners
+  learn               keep the experts your own prompts use in VRAM
+  clear               find leftovers of this tool and delete them, one question each
+  doctor              look for BIOS, driver and memory problems
+
+The original syntax works too, and runs inside Docker:
+  radiance --config FILE.yaml [--check]
+
+Options: -h, --help (also after any command)   -V, --version
+"""
+import argparse, base64, difflib, glob, hashlib, html, json, os, re, shlex, shutil, signal, socket, subprocess, sys, tempfile, time
+import urllib.error, urllib.parse, urllib.request, uuid, zipfile
+
+VERSION = "1.5.0"
+HOME = os.path.expanduser("~")
+CONF_HOME = os.environ.get("XDG_CONFIG_HOME", HOME + "/.config")
+STATE_HOME = os.environ.get("XDG_STATE_HOME", HOME + "/.local/state")
+CONF, STATE = CONF_HOME + "/radiance", STATE_HOME + "/radiance"
+SETTINGS, YAML = CONF + "/settings.json", CONF + "/config.yaml"
+STATS, PROFILE, TUNED = "expert-stats.json", "expert-profile.json", "tune.json"       # in each model's state folder
+BOX = "radiance"                    # the container's name
+MODEL_ID = "qwen4"
+MODEL_DIRS = (HOME + "/Models", HOME + "/models")
+MIB, GIB = 1 << 20, 1 << 30
+CTX = 131072
+PORT = 8000
+BUILD = "Build one from https://github.com/opengfx1030/radiance with: docker/build.sh -t gfx1030"
+
+
+def die(msg, code=1):
+    sys.stdout.flush()
+    print("radiance: " + msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def note(msg):
+    print("note: " + msg)
+
+
+def run(cmd, **kw):
+    return subprocess.run(cmd, text=True, capture_output=True, **kw)
+
+
+def read(path, default=""):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def load():
+    """The saved settings; the first use of any command creates them."""
+    if not os.path.exists(SETTINGS):
+        print("first run: setting up")
+        setup(find_model(None))
+        print()
+    with open(SETTINGS) as f:
+        s = json.load(f)
+    s = take_edits(s)
+    if "others" not in s:            # written before each model had its own folder: move its files there
+        s["others"] = {}
+        os.makedirs(os.path.dirname(state(s, STATS)), exist_ok=True)
+        for f in (STATS, PROFILE, TUNED):
+            if os.path.exists(STATE + "/" + f):
+                os.replace(STATE + "/" + f, state(s, f))
+        save(s)
+    return s
+
+
+def take_edits(s):
+    """Changes the user made in config.yaml itself become settings, else the next save would drop them."""
+    text = read(YAML)
+    if not text:                     # deleted: the way back to the saved settings
+        save(s)
+        return s
+    if text == s.get("written", "").strip():
+        return s
+    before, after = parse_yaml(s.get("written") or render(s)), None
+    ok = False
+    try:
+        after = parse_yaml(text)
+        if "written" not in s:       # from version 1.4 or older, which kept the counts elsewhere
+            for key in ("expert-stats", "expert-profile"):
+                before.pop(("models", key), None)
+                after.pop(("models", key), None)
+        t = edited(s, before, after)
+        names = [k for (sec, k) in sorted(before.keys() | after.keys())
+                 if scalar(before.get((sec, k), "")) != scalar(after.get((sec, k), ""))]
+        if not names:                # only comments or spaces
+            return s
+        err = save_checked(t, s)
+        ok = not err
+    except RuntimeError as e:
+        err = str(e)
+    finally:                         # refused, or Docker is off: the user's text stays as it was
+        if not ok:
+            with open(YAML, "w") as f:
+                f.write(text + "\n")
+    if err:
+        die("your change in %s cannot be used: %s\nCorrect it, or delete that file to go back to the saved settings" % (YAML, err))
+    print("note: kept your changes in config.yaml: " + ", ".join(names), file=sys.stderr)
+    return t
+
+
+def model_path(s):
+    return os.path.realpath(os.path.join(s["models_dir"], s["model"]))
+
+
+def state_name(path):
+    """The name of a model's state folder. Two files with the same name in different folders stay apart."""
+    name = re.sub(r"[^\w.-]", "_", os.path.splitext(os.path.basename(path))[0])[:80]
+    return name + "-" + hashlib.sha256(os.fsencode(path)).hexdigest()[:8]
+
+
+def state(s, name):
+    """One of the files kept for the active model."""
+    return "/".join((STATE, state_name(model_path(s)), name))
+
+
+def save(s):
+    os.makedirs(CONF, exist_ok=True)
+    os.makedirs(os.path.dirname(state(s, STATS)), exist_ok=True)
+    s["written"] = render(s)         # to notice when the user edits the file
+    for path, text in ((YAML, s["written"]), (SETTINGS, json.dumps(s, indent=2))):
+        with open(path + ".tmp", "w") as f:
+            f.write(text)
+        os.replace(path + ".tmp", path)
+
+
+# ---------------------------------------------------------------- machine facts
+
+def card():
+    """sysfs directory of the AMD card with the most VRAM."""
+    best, size = None, 0
+    for d in glob.glob("/sys/class/drm/card[0-9]*/device"):
+        v = read(d + "/mem_info_vram_total")
+        if read(d + "/vendor") == "0x1002" and v.isdigit() and int(v) > size:
+            best, size = d, int(v)
+    return best
+
+
+def meminfo(key):
+    m = re.search(r"^%s:\s+(\d+) kB" % key, read("/proc/meminfo"), re.M)
+    return int(m.group(1)) * 1024 if m else 0
+
+
+# ---------------------------------------------------------------- docker
+
+def docker(*args):
+    try:
+        r = run(["docker", *args])
+    except FileNotFoundError:
+        die("docker is not installed")
+    if r.returncode and re.search(r"cannot connect to the docker daemon|is the docker daemon running", r.stderr, re.I):
+        die("Docker is not running. Start it: sudo systemctl start docker")
+    if r.returncode and re.search(r"permission denied.*docker", r.stderr, re.I | re.S):
+        die("you may not use Docker. Run: sudo usermod -aG docker $USER   then log out and in")
+    return r
+
+
+def gid(name):
+    for l in read("/etc/group").splitlines():
+        f = l.split(":")
+        if f[0] == name:
+            return f[2]
+    out = run(["getent", "group", name]).stdout.split(":")
+    return out[2] if len(out) > 2 else die("no '%s' group on this system" % name)
+
+
+def box_args(s):
+    """The options every container needs: the card, the model folder, the config and the state."""
+    return ["--init", "--network", "host", "--device", "/dev/kfd", "--device", "/dev/dri",
+            "--group-add", gid("render"), "--group-add", gid("video"),
+            "--ulimit", "memlock=-1:-1", "--security-opt", "seccomp=unconfined",
+            "-v", s["models_dir"] + ":/models:ro,z", "-v", CONF + ":/config:ro,z", "-v", STATE + ":/state:z"]
+
+
+def tool(s, program, *args):
+    """Run one of the image's programs once."""
+    return docker("run", "--rm", *box_args(s), "--entrypoint", program, s["image"], *args)
+
+
+# ---------------------------------------------------------------- container facts
+
+def planes(s, pattern):
+    r = tool(s, "rad-info", "--planes", pattern, "/models/" + s["model"])
+    if r.returncode:
+        die("rad-info could not read the model:\n" + (r.stderr + r.stdout)[-2000:])
+    return sum(int(l.split()[1]) for l in r.stdout.splitlines() if len(l.split()) >= 3 and l[0].isdigit())
+
+
+def inspect(s):
+    total = planes(s, "*")
+    info = {"total": total,
+            "ple": planes(s, "*ple_ngram*"),
+            "experts": planes(s, "*_exps.*"),
+            "embed": planes(s, "token_embd.weight")}
+    if not info["ple"] or not info["experts"]:
+        die("that is not Qwen4-35B-A3B. The automatic memory setup only knows that model; run others with: radiance --config FILE.yaml")
+    meta = tool(s, "rad-info", "--meta", "/models/" + s["model"]).stdout
+    if re.search(r"draft\.architectures.*DFlash2", meta):
+        info["drafter"] = "dflash2"
+    elif re.search(r"mtp_num_hidden_layers\D+[1-9]", meta):
+        info["drafter"] = "mtp"
+    else:
+        info["drafter"] = "none"
+    info["vision"] = "vision_config.patch_size" in meta
+    return info
+
+
+# Bytes of cache per token of context: 10 sparse-attention layers + 1 for an MTP head,
+# 2 KV heads, K and V of 256 values each, plus 64 bytes of block key per layer.
+KV_ROW = {"bf16": 1024, "i8": 516, "i6r": 388, "i4r": 260}
+
+
+def kv_bytes(dtype, ctx):
+    return 11 * (2 * KV_ROW.get(dtype, 516) + 64) * ctx
+
+
+def size_pool(info, model_cfg, vram, held, headroom=512):
+    """MiB of pinned RAM for experts that do not fit beside a FULL context, with 1 GiB of slack."""
+    statics = info["total"] - info["ple"] - info["experts"] - info["embed"]
+    overhead = 2400 * MIB        # activation arena, prefill staging, queues, driver drift (estimate)
+    on_card = vram - held - headroom * MIB - overhead - statics - \
+        kv_bytes(model_cfg["kv-cache-dtype"], model_cfg["max-model-len"])
+    need = info["experts"] - max(on_card, 0) + GIB
+    return max(1024, int(-(-need // (256 * MIB)) * 256))
+
+
+# ---------------------------------------------------------------- configuration
+
+def in_box(path):
+    """How the server sees a file under STATE."""
+    return "/state" + path[len(STATE):]
+
+
+def base_model_cfg(info):
+    return {
+        "tp": 1,
+        # memory: one long chat plus one small side request, vision tower on the card
+        "max-model-len": CTX,
+        "max-num-seqs": 2,
+        "kv-cache-dtype": "i8",
+        "placement": "expert_tiered",
+        "vision-tower-placement": "vram",
+        "embedding-placement": "ram",
+        "ngram-placement": "disk",
+        "mm-max-patches": 8192,          # one 1080p picture at native size; larger ones are scaled down
+        "vision-cache-mib": 256,         # a picture already seen is not encoded again
+        # prefill: every step copies the off-card experts over PCIe once, so make steps large
+        "max-num-batched-tokens": 4096,
+        "checkpoint-interval": 4096,
+        # follow-up turns resume instead of re-reading the chat
+        "checkpoint-slots": 32,
+        "checkpoint-dtype": "bf16",
+        "prefix-cache-mib": 1024,
+        "prefix-resume": "nearest",
+        # drafting
+        "num-speculative-tokens": {"dflash2": 3, "mtp": 2, "none": 0}[info["drafter"]],
+        # Qwen's sampling for thinking mode
+        "temp": 1.0, "top-p": 0.95, "top-k": 20,
+    }
+
+
+def model_cfg(s):
+    m = base_model_cfg(s["info"])
+    m["expert-stats"] = in_box(state(s, STATS))
+    m.update(s.get("overrides", {}))
+    if "host-pool-mib" not in m:
+        free = s.get("top", {}).get("memory.gpu-headroom-mib")
+        m["host-pool-mib"] = size_pool(s["info"], m, s["vram"], s["held"], max(512, free if type(free) is int else 0))
+    if os.path.exists(state(s, PROFILE)):
+        m.setdefault("expert-profile", in_box(state(s, PROFILE)))
+    return {k: v for k, v in m.items() if v is not None and k not in s.get("unsupported", [])}
+
+
+def scalar(v):
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return str(v)
+    return json.dumps(str(v))       # quoted, so on/off stay strings
+
+
+def render(s):
+    top = {"server": {"host": "127.0.0.1", "port": str(s["port"])},
+           "memory": {"gpu-headroom-mib": str(s["headroom"]), "host-headroom-mib": "4096"},
+           "scheduler": {"load-timeout": "900s"}}
+    if s.get("kernels"):
+        top["server"]["kernels"] = s["kernels"]
+    if "queue-reserve" not in s.get("unsupported", []):
+        top["memory"]["queue-reserve"] = "0            # one model: no idle queues, about 41 MiB of VRAM each"
+    for k, v in s.get("top", {}).items():            # from `radiance edit`
+        section, key = k.split(".", 1)
+        if key not in s.get("unsupported", []):
+            top.setdefault(section, {})[key] = scalar(v)
+    out = ["# Made by `radiance`. You can change it here: the next radiance command checks your changes and keeps them."]
+    for section, keys in top.items():
+        out += [section + ":"] + ["  %s: %s" % kv for kv in keys.items()]
+    out += ["models:", "  %s:" % MODEL_ID, "    model: " + json.dumps("/models/" + s["model"])]
+    out += ["    %s: %s" % (k, scalar(v)) for k, v in model_cfg(s).items()]
+    return "\n".join(out) + "\n"
+
+
+def try_check(s):
+    r = tool(s, "radiance", "--config", "/config/config.yaml", "--check")
+    return None if r.returncode == 0 else (r.stderr + r.stdout)[-3000:]
+
+
+def save_checked(new, old):
+    """Save `new` if radiance accepts it, else keep `old` and return the reason."""
+    ok = False
+    try:
+        save(new)
+        err = try_check(new)
+        ok = err is None
+    finally:                         # also when Docker is off or Ctrl+C stops the check
+        if not ok:
+            save(old)
+    if err:
+        lines = [l for l in err.splitlines() if l.startswith("E ")]
+        return lines[0][2:].lstrip("-") if lines else err.strip()
+
+
+# ---------------------------------------------------------------- models
+
+def models():
+    """Every .rad file under the model folders, the active model's folder included."""
+    dirs = list(MODEL_DIRS)
+    if os.path.exists(SETTINGS):
+        try:
+            with open(SETTINGS) as f:
+                dirs.append(json.load(f)["models_dir"])
+        except (OSError, ValueError, KeyError):
+            pass
+    return sorted({os.path.realpath(p) for d in dirs for p in glob.glob(d + "/**/*.rad", recursive=True)})
+
+
+def find_model(name):
+    """A path, a file name, or any part of one that matches a single file."""
+    found = models()
+    if name:
+        p = os.path.realpath(os.path.expanduser(name))
+        if os.path.isfile(p):
+            return p
+        exact = [m for m in found if name in (os.path.basename(m), os.path.basename(m)[:-4])]
+        hits = exact or [m for m in found if name.lower() in os.path.basename(m).lower()]
+    else:
+        hits = [m for m in found if "qwen4" in os.path.basename(m).lower()]
+    if len(hits) == 1:
+        return hits[0]
+    if not hits:
+        die(("no model matches '%s'" % name if name else "no Qwen4 .rad file found") + " under ~/Models; see: radiance list")
+    die("which model? Name one:\n  " + "\n  ".join("radiance use " + os.path.basename(h) for h in hits))
+
+
+def pick_image():
+    """The newest local radiance image."""
+    r = docker("images", "radiance", "--format", "{{.Repository}}:{{.Tag}}")
+    tags = [t for t in r.stdout.split() if not t.endswith("<none>")]
+    if not tags:
+        die("no local Docker image called radiance. " + BUILD)
+    return tags[0]
+
+
+def pick_kernels(s):
+    """The kernel libraries to load, the card's own first. None: radiance chooses."""
+    r = tool(s, "rad-info", "--plugins")
+    rows = re.findall(r"^ *\d+ +(\S+) .*kernel\(s\).*built for (.*)$", r.stdout, re.M)
+    if r.returncode or not rows:
+        note("could not list the image's plugins; radiance will choose the kernels itself")
+        return None
+    shared = ("spechub", "libavx", "libgeneric")
+    usable = [n for n, target in rows if "no device code" not in target]
+    own = [n for n, target in rows if n in usable and n not in shared and not target.startswith("host")]
+    if not own:
+        die("the image %s has no kernels for this card. For an RDNA2 card: %s" % (s["image"], BUILD))
+    if "libgfx1030" in own:
+        first = "libgfx1030"
+    elif "libr2d" in own:
+        first = "libr2d"
+        note("this image has upstream's RDNA2 kernels, not the libgfx1030 ones this tool was tested with")
+    else:
+        return None                  # another kind of card: nothing is known here about its kernels
+    return ",".join([first] + [k for k in shared if k in usable])
+
+
+def port_taken(s):
+    return "another server is using port %d. Stop it first" % s["port"]
+
+
+def free_port(port):
+    """`port`, or the next free one when another program has it."""
+    for p in range(port, port + 20):
+        with socket.socket() as c:
+            c.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                c.bind(("127.0.0.1", p))
+            except OSError:
+                continue
+        if p != port:
+            note("another program uses port %d, so this server gets port %d" % (port, p))
+        return p
+    die("ports %d to %d are all in use" % (port, port + 19))
+
+
+gib = lambda x: "%.1f GiB" % (x / GIB)
+
+
+def setup(model, image=None, port=PORT, keep=None):
+    """Measure the card and the model, write the config. `keep`: settings to carry over."""
+    keep = keep or {}
+    if not os.path.exists(SETTINGS):
+        port = free_port(port)
+    s = {"image": image or pick_image(), "models_dir": os.path.dirname(model), "model": os.path.basename(model),
+         "port": port, "overrides": keep.get("overrides", {}), "top": keep.get("top", {}),
+         "others": keep.get("others", {}), "unsupported": []}
+    os.makedirs(CONF, exist_ok=True)
+    os.makedirs(STATE, exist_ok=True)
+    r = docker("image", "inspect", "-f", '{{.Created}} {{index .Config.Labels "org.opencontainers.image.revision"}}', s["image"])
+    if r.returncode:
+        die("no Docker image called %s; see: docker images radiance" % s["image"])
+    if healthy(s):
+        die(port_taken(s))
+    built = r.stdout.split()
+    s["kernels"] = pick_kernels(s)
+    s["info"] = info = inspect(s)
+    c = card()
+    if not c:
+        die("no AMD card found in /sys/class/drm")
+    s["vram"] = int(read(c + "/mem_info_vram_total"))
+    s["held"] = max(int(read(c + "/mem_info_vram_used", "0")), 300 * MIB)
+    s["headroom"] = 512 if s["held"] > 600 * MIB else 160      # room for the desktop to grow
+    m = model_cfg(s)
+    pinned = (m["host-pool-mib"] + m["prefix-cache-mib"] + m.get("vision-cache-mib", 0)) * MIB + info["embed"] + GIB
+    ram = meminfo("MemTotal")
+    if pinned > ram - 8 * GIB:
+        die("%s is too big for this PC: it would pin %s of %s of RAM. Nothing was changed."
+            % (s["model"], gib(pinned), gib(ram)))
+    before = read(SETTINGS) and json.loads(read(SETTINGS))
+    save(s)
+    err = try_check(s)
+    if err:                          # an older image: leave out the newer options it refuses
+        for key in ("queue-reserve", "vision-cache-mib"):
+            s["unsupported"].append(key)
+            save(s)
+            now = try_check(s)
+            if now is None:
+                break
+        else:
+            save(before) if before else os.remove(SETTINGS)
+            die("radiance rejects the config:\n" + now)
+        for key in list(s["unsupported"]):
+            t = dict(s, unsupported=[k for k in s["unsupported"] if k != key])
+            save(t)
+            if try_check(t) is None:
+                s = t
+        save(s)
+        note("this image does not know some newer settings; left out: " + ", ".join(s["unsupported"]))
+    rev = ", commit " + built[1][:8] if re.fullmatch("[0-9a-f]{7,40}", built[-1]) else ""
+    print("image   %s, built %s%s" % (s["image"], built[0][:10], rev))
+    print("model   %s" % s["model"])
+    print("VRAM    %s, %s already used by the desktop" % (gib(s["vram"]), gib(s["held"])))
+    print("RAM     about %s of %s will be reserved while it runs" % (gib(pinned), gib(ram)))
+    return s
+
+
+def cmd_list(a):
+    active = ""
+    if os.path.exists(SETTINGS):
+        s = load()
+        active = os.path.realpath(os.path.join(s["models_dir"], s["model"]))
+    found = models()
+    if not found:
+        die("no .rad files under ~/Models")
+    w = max(len(os.path.basename(m)) for m in found)
+    print("  %-*s  %9s  %s" % (w, "NAME", "SIZE", "FOLDER"))
+    for m in found:
+        print("%s %-*s  %9s  %s" % ("*" if m == active else " ", w, os.path.basename(m), gib(os.path.getsize(m)),
+                                    os.path.dirname(m).replace(HOME, "~")))
+
+
+def cmd_show(a):
+    s = load()
+    if a.model:
+        p = find_model(a.model)
+        t = dict(s, models_dir=os.path.dirname(p), model=os.path.basename(p))
+        i = inspect(t)
+    else:
+        t, i = s, s["info"]
+    print("model          %s" % t["model"])
+    print("file           %s" % gib(i["total"]))
+    print("n-gram table   %s, read from the SSD" % gib(i["ple"]))
+    print("experts        %s, in VRAM as far as they fit, the rest in RAM" % gib(i["experts"]))
+    print("other weights  %s, in VRAM (token embedding: %s in RAM)"
+          % (gib(i["total"] - i["ple"] - i["experts"] - i["embed"]), gib(i["embed"])))
+    print("drafter        %s" % {"dflash2": "DFlash2", "mtp": "MTP", "none": "none"}[i["drafter"]])
+    print("vision         %s" % ("yes" if i["vision"] else "no"))
+
+
+def cmd_use(a):
+    old = load() if os.path.exists(SETTINGS) else None
+    if not a.model and not old:
+        return void(setup(find_model(None), a.docker_image))
+    p = find_model(a.model) if a.model else model_path(old)
+    same = bool(old) and p == model_path(old)
+    if not same:                     # refuse a wrong file before touching the running server
+        inspect({"image": a.docker_image or (old and old["image"]) or pick_image(),
+                 "models_dir": os.path.dirname(p), "model": os.path.basename(p)})
+    was_up = is_active()
+    if was_up:
+        print("stopping the server to measure free memory")
+        stop()
+    keep, moved = {}, None
+    if same:                         # keep the changed settings, work out the memory split again
+        keep = {"overrides": dict(old["overrides"]), "top": old.get("top", {}), "others": old["others"]}
+        keep["overrides"].pop("host-pool-mib", None)
+    elif old:                        # put this model's settings away, take out the other's
+        others = dict(old["others"])
+        others[model_path(old)] = {"overrides": old["overrides"], "top": old.get("top", {})}
+        if p not in others:          # the same file name, gone from its old place: it was moved
+            moved = next((q for q in others if os.path.basename(q) == os.path.basename(p) and not os.path.exists(q)), None)
+        keep = dict(others.pop(moved or p, {}), others=others)
+    try:
+        s = setup(p, a.docker_image or (old and old["image"]), old["port"] if old else PORT, keep)
+        if moved and os.path.isdir(STATE + "/" + state_name(moved)):
+            os.rename(STATE + "/" + state_name(moved), STATE + "/" + state_name(p))
+            save(s)
+        if not same and (s["overrides"] or s["top"]):
+            print("using the settings you changed for this model before")
+    finally:
+        if was_up:
+            print()
+            cmd_start(a)
+
+
+def void(_):
+    return None
+
+
+# ---------------------------------------------------------------- server
+
+def box(fmt):
+    r = docker("inspect", "-f", fmt, BOX)
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def is_active():
+    return box("{{.State.Status}}") in ("running", "restarting", "created")
+
+
+def stop():
+    docker("stop", "-t", "90", BOX)
+    docker("rm", "-f", BOX)
+
+
+def journal(n=30):
+    r = docker("logs", "--tail", str(n), BOX)
+    return r.stdout + r.stderr
+
+
+def healthy(s):
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:%d/health" % s["port"], timeout=3) as r:
+            return r.status == 200
+    except OSError:
+        return False
+
+
+def start(s, quiet=False, timeout=900):
+    """Start and wait until it answers. Returns None, or the log tail when it failed."""
+    quiet = quiet or not sys.stdout.isatty()
+    err = try_check(s)
+    if err:
+        return "radiance rejects the config:\n" + err
+    stop()
+    if healthy(s):
+        return port_taken(s)
+    r = docker("run", "-d", "--name", BOX, "--restart", "on-failure:3", "--stop-timeout", "90",
+               "--log-opt", "max-size=20m", *box_args(s), s["image"], "--config", "/config/config.yaml")
+    if r.returncode:
+        docker("rm", "-f", BOX)
+        return r.stderr
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        if healthy(s):
+            if not quiet:
+                print("\rready in %.0f s                " % (time.time() - t0))
+            return None
+        st = box("{{.State.Status}} {{.RestartCount}}").split()
+        if not st or st[0] in ("exited", "dead") or st[-1] not in ("0", "value>"):
+            log = journal()
+            stop()
+            return log or "the container disappeared"
+        if not quiet:
+            print("\rloading... %.0f s" % (time.time() - t0), end="", flush=True)
+        time.sleep(1)
+    log = journal()
+    stop()
+    return "no answer after %d s\n%s" % (timeout, log)
+
+
+POOL_HINT = re.compile(r"host-pool-mib|do not fit|does not fit|pinned host pool|insufficient", re.I)
+
+
+def where(s):
+    print("dashboard  http://127.0.0.1:%d/\nAPI        http://127.0.0.1:%d/v1   model: %s" % (s["port"], s["port"], MODEL_ID))
+
+
+def cmd_start(a):
+    s = load()
+    if getattr(a, "cmd", "") == "start" and is_active() and healthy(s):
+        print("already running")
+        return where(s)
+    for attempt in range(4):
+        err = start(s)
+        if err is None:
+            return where(s)
+        pool = model_cfg(s)["host-pool-mib"] + 1024
+        # A refused split names the pool; give the experts more RAM and retry, within reason.
+        if attempt < 3 and POOL_HINT.search(err) and pool * MIB < meminfo("MemTotal") - 11 * GIB:
+            print("\nthe experts need more RAM; retrying with %d MiB" % pool)
+            s["overrides"]["host-pool-mib"] = pool
+            save(s)
+            continue
+        die("the server did not start.\n\n" + err)
+
+
+def cmd_stop(a):
+    if box("{{.State.Status}}"):
+        stop()
+        print("stopped")
+    else:
+        print("not running")
+
+
+def cmd_serve(a):
+    s = load()
+    if is_active():
+        die("already running in the background; stop it first: radiance stop")
+    err = try_check(s)
+    if err:
+        die("radiance rejects the config:\n" + err)
+    if healthy(s):
+        die(port_taken(s))
+    docker("rm", "-f", BOX)
+    tty = ["-t"] if sys.stdout.isatty() else []
+    os.execvp("docker", ["docker", "run", "--rm", *tty, "--name", BOX, "--stop-timeout", "90", *box_args(s),
+                         s["image"], "--config", "/config/config.yaml"])
+
+
+def cmd_status(a):
+    s = load()
+    st, up = box("{{.State.Status}}"), healthy(s)
+    state = "running" if st == "running" and up else "loading" if st in ("running", "restarting") else "stopped"
+    print("server  %s" % state)
+    if state == "stopped" and up:
+        print("        " + port_taken(s))
+    print("model   %s" % s["model"])
+    c = card()
+    if c:
+        print("VRAM    %.1f of %.1f GiB used" % (int(read(c + "/mem_info_vram_used", "0")) / GIB, s["vram"] / GIB))
+    print("RAM     %.1f GiB available" % (meminfo("MemAvailable") / GIB))
+    if state == "running":
+        where(s)
+    sys.exit(0 if state == "running" else 3)
+
+
+def cmd_logs(a):
+    if not box("{{.State.Status}}"):
+        die("not running, so there is no log")
+    os.execvp("docker", ["docker", "logs", "--tail", str(a.tail), *(["-f"] if a.follow else []), BOX])
+
+
+# ---------------------------------------------------------------- requests
+
+NO_THINK = {"chat_template_kwargs": {"enable_thinking": False}, "temperature": 0.7, "top_p": 0.8,
+            "presence_penalty": 1.5}          # Qwen's own settings for answers without thinking
+
+
+def post(s, messages, **extra):
+    req = urllib.request.Request("http://127.0.0.1:%d/v1/chat/completions" % s["port"],
+                                 json.dumps({"model": MODEL_ID, "messages": messages, **extra}).encode(),
+                                 {"Content-Type": "application/json"})
+    try:
+        return urllib.request.urlopen(req, timeout=1800)
+    except urllib.error.HTTPError as e:
+        text = e.read().decode(errors="replace")
+        try:
+            text = json.loads(text)["error"]["message"]
+        except (ValueError, KeyError, TypeError):
+            pass
+        raise RuntimeError("the server refused it (%d): %s" % (e.code, text[:1500]))
+    except OSError as e:
+        raise RuntimeError("cannot reach the server (%s)" % e)
+
+
+def chat(s, content, **extra):
+    try:
+        with post(s, [{"role": "user", "content": content}], **extra) as r:
+            return json.load(r)
+    except RuntimeError as e:
+        die(str(e))
+
+
+# Without these characters a model cannot recolour the terminal, move the cursor or write to the clipboard.
+CONTROL = {c: None for c in (*range(32), *range(127, 160)) if chr(c) not in "\n\t"}
+
+
+def stream(s, messages, think, show_thinking):
+    """Print the answer as it arrives, without control characters. Returns (answer, thinking, timings) as sent."""
+    dim, off = ("\033[2m", "\033[0m") if sys.stdout.isatty() else ("", "")
+    out, thought, timings, dimmed = [], [], {}, False
+    extra = {} if think else NO_THINK
+    try:
+        with post(s, messages, stream=True, stream_options={"include_usage": True}, **extra) as r:
+            for raw in r:
+                raw = raw.decode("utf-8", "replace").strip()
+                if not raw.startswith("data:") or raw == "data: [DONE]":
+                    continue
+                d = json.loads(raw[5:])
+                if d.get("error"):
+                    raise RuntimeError(str(d["error"].get("message", d["error"])))
+                timings = d.get("timings") or timings
+                for ch in d.get("choices") or []:
+                    delta = ch.get("delta") or {}
+                    t = delta.get("reasoning_content") or delta.get("reasoning") or ""
+                    if t:
+                        thought.append(t)
+                        if show_thinking:
+                            if not dimmed:
+                                print(dim, end="")
+                                dimmed = True
+                            print(t.translate(CONTROL), end="", flush=True)
+                    if delta.get("content"):
+                        if dimmed:
+                            print(off + "\n")
+                            dimmed = False
+                        out.append(delta["content"])
+                        print(delta["content"].translate(CONTROL), end="", flush=True)
+    except BrokenPipeError:
+        raise
+    except OSError as e:
+        raise RuntimeError("the connection broke (%s)" % e)
+    finally:
+        if dimmed:
+            print(off, end="")
+        if out or thought:
+            print(flush=True)
+    return "".join(out), "".join(thought), timings
+
+
+def speed(t, limit=0):
+    if t and sys.stderr.isatty():
+        print("\033[2m[%s tokens, %.1f tok/s]\033[0m" % (t.get("predicted_n"), t.get("predicted_per_second") or 0), file=sys.stderr)
+        if limit and sum(t.get(k) or 0 for k in ("cache_n", "prompt_n", "predicted_n")) > .85 * limit:
+            print("This chat is almost full. /clear starts a new one.", file=sys.stderr)
+
+
+# ---------------------------------------------------------------- attachments
+
+PICTURE_MAGIC = ((b"\x89PNG", "image/png"), (b"\xff\xd8\xff", "image/jpeg"), (b"GIF8", "image/gif"),
+                 (b"BM", "image/bmp"), (b"II*\0", "image/tiff"), (b"MM\0*", "image/tiff"))
+MAX_TEXT = 400000                   # characters, very roughly 100K tokens
+
+
+def picture(data, mime):
+    return {"type": "image_url", "image_url": {"url": "data:%s;base64,%s" % (mime, base64.b64encode(data).decode())}}
+
+
+def text_part(name, text):
+    text = text.strip()
+    if not text:
+        raise RuntimeError("%s has no text in it" % name)
+    if len(text) > MAX_TEXT:
+        raise RuntimeError("%s is too long for one chat (%d characters, the limit is %d)" % (name, len(text), MAX_TEXT))
+    return {"type": "text", "text": "--- file: %s ---\n%s\n--- end of %s ---" % (name, text, name)}
+
+
+def helper(cmd, package, timeout=60):
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=timeout)
+    except FileNotFoundError:
+        raise RuntimeError("this needs %s. Install the package %s" % (cmd[0], package))
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("%s took too long" % cmd[0])
+    return r
+
+
+def read_pdf(path, name):
+    r = helper(["pdftotext", "-layout", path, "-"], "poppler-utils (or poppler)")
+    if r.returncode:
+        raise RuntimeError("cannot read %s: %s" % (name, r.stderr.decode(errors="replace").strip()[:200] or "damaged or locked"))
+    text = r.stdout.decode("utf-8", "replace")
+    pages = max(text.count("\f"), 1)
+    if len(text.strip()) >= 20 * pages:
+        return [text_part(name, text.replace("\f", "\n\n"))], "%d page%s" % (pages, "" if pages == 1 else "s")
+    with tempfile.TemporaryDirectory(prefix="radiance-") as d:       # a scan: send pictures of the pages
+        helper(["pdftoppm", "-r", "110", "-l", "8", "-png", path, d + "/p"], "poppler-utils (or poppler)")
+        parts = []
+        for f in sorted(glob.glob(d + "/p*.png")):
+            with open(f, "rb") as h:
+                parts.append(picture(h.read(), "image/png"))
+    if not parts:
+        raise RuntimeError("cannot read %s" % name)
+    return parts, "scan, %s%d pages as pictures" % ("first " if pages > len(parts) else "", len(parts))
+
+
+def read_office(path, name, ext):
+    """The text of a Word, OpenDocument, PowerPoint or Excel file. They are zip files of XML."""
+    plain = lambda x: html.unescape(re.sub(r"<[^>]+>", "", x))
+    try:
+        with zipfile.ZipFile(path) as z:
+            def member(n):
+                if z.getinfo(n).file_size > 64 * MIB:
+                    raise RuntimeError("%s is too large" % name)
+                return z.read(n).decode("utf-8", "replace")
+            num = lambda n: int(re.search(r"(\d+)\.xml$", n).group(1))
+            if ext == ".docx":
+                x = re.sub(r"<w:tab/>|</w:tc>", "\t", member("word/document.xml"))
+                return plain(re.sub(r"</w:p>|<w:br[^>]*/>", "\n", x))
+            if ext in (".odt", ".ods", ".odp"):
+                x = re.sub(r"<text:tab/>|</table:table-cell>", "\t", member("content.xml"))
+                return plain(re.sub(r"</text:p>(?!\t)|</text:h>|</table:table-row>", "\n", x))
+            if ext == ".pptx":
+                slides = sorted((n for n in z.namelist() if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)), key=num)
+                return "\n\n".join("Slide %d\n%s" % (k, plain(re.sub(r"</a:p>", "\n", member(n)))) for k, n in enumerate(slides, 1))
+            shared = []
+            if "xl/sharedStrings.xml" in z.namelist():
+                shared = [plain(x) for x in re.findall(r"<si>(.*?)</si>", member("xl/sharedStrings.xml"), re.S)]
+            out = []
+            for k, n in enumerate(sorted((n for n in z.namelist() if re.fullmatch(r"xl/worksheets/sheet\d+\.xml", n)), key=num), 1):
+                out.append("Sheet %d" % k)
+                for row in re.findall(r"<row[^>]*>(.*?)</row>", member(n), re.S):
+                    cells = []
+                    for attrs, body in re.findall(r"<c([^>]*?)(?:/>|>(.*?)</c>)", row, re.S):
+                        v = re.search(r"<v>(.*?)</v>", body, re.S)
+                        v = html.unescape(v.group(1)) if v else plain(body)
+                        cells.append(shared[int(v)] if 't="s"' in attrs and v.isdigit() and int(v) < len(shared) else v)
+                    out.append("\t".join(cells))
+            return "\n".join(out)
+    except (zipfile.BadZipFile, KeyError, AttributeError):
+        raise RuntimeError("%s is damaged or not really a %s file" % (name, ext))
+
+
+def attach(path):
+    """(message parts, what to call it) for one file. Raises RuntimeError with the reason it cannot."""
+    path = os.path.expanduser(path)
+    name, ext = os.path.basename(path), os.path.splitext(path)[1].lower()
+    if os.path.isdir(path):
+        raise RuntimeError("%s is a folder; add its files one by one" % path)
+    if not os.path.isfile(path):
+        raise RuntimeError("no such file: " + path)
+    try:
+        if os.path.getsize(path) > 64 * MIB:
+            raise RuntimeError("%s is larger than 64 MB" % name)
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError as e:
+        raise RuntimeError("cannot read %s: %s" % (path, e.strerror))
+    mime = next((m for magic, m in PICTURE_MAGIC if data.startswith(magic)), None)
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        mime = "image/webp"
+    if mime:
+        return [picture(data, mime)], "picture"
+    if data.startswith(b"%PDF"):
+        return read_pdf(path, name)
+    if ext in (".docx", ".odt", ".ods", ".odp", ".pptx", ".xlsx"):
+        return [text_part(name, read_office(path, name, ext))], "document"
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return [text_part(name, data.decode("utf-16", "replace"))], "text"
+    if b"\0" in data[:8192]:
+        raise RuntimeError("cannot read %s: it is not a picture, PDF, office or text file" % name)
+    try:
+        return [text_part(name, data.decode("utf-8-sig"))], "text"
+    except UnicodeDecodeError:
+        return [text_part(name, data.decode("latin-1"))], "text"
+
+
+def image_part(path):
+    parts, _ = attach(path)
+    if parts[0]["type"] != "image_url":
+        raise RuntimeError("%s is not a picture; use: radiance chat FILE" % path)
+    return parts[0]
+
+
+def clipboard():
+    """What is on the clipboard: ("picture", bytes, mime), ("files", [paths]) or ("text", str)."""
+    wayland = bool(os.environ.get("WAYLAND_DISPLAY"))
+    if wayland:
+        get = lambda t: helper(["wl-paste", "--no-newline", "--type", t], "wl-clipboard", 8).stdout
+        types = helper(["wl-paste", "--list-types"], "wl-clipboard", 8).stdout.decode(errors="replace").split("\n")
+    else:
+        get = lambda t: helper(["xclip", "-selection", "clipboard", "-t", t, "-o"], "xclip", 8).stdout
+        types = get("TARGETS").decode(errors="replace").split("\n")
+    types = [t.strip() for t in types]
+    if "text/uri-list" in types:
+        uris = [u.strip() for u in get("text/uri-list").decode("utf-8", "replace").splitlines()]
+        files = [urllib.parse.unquote(u[7:]) for u in uris if u.startswith("file:///")]
+        if files:
+            return "files", files
+    for t in ("image/png", "image/jpeg", "image/webp", "image/bmp", "image/tiff", "image/gif"):
+        if t in types:
+            data = get(t)
+            if data:
+                return "picture", data, t
+    for t in ("text/plain;charset=utf-8", "UTF8_STRING", "text/plain"):
+        if t in types:
+            return "text", get(t).decode("utf-8", "replace")
+    raise RuntimeError("the clipboard is empty")
+
+
+# ---------------------------------------------------------------- chat
+
+CHAT_HELP = """Ctrl+V        paste a picture or copied files (text: Ctrl+Shift+V)
+/file FILE    attach a file, or drag it into the window
+/think        thinking on or off
+/clear        start over
+Ctrl+C        stop an answer
+Ctrl+D        leave, the chat is deleted"""
+CHAT_COMMANDS = ("/file", "/think", "/clear", "/help", "/exit")
+NO_PASTE = "[could not paste: "
+CLIP = "@clip@"                     # typed by the Ctrl+V key binding, swapped at once for a marker
+
+
+class Attachments:
+    """Everything attached in this chat, by the marker that stands for it in a message."""
+
+    def __init__(self):
+        self.held, self.count = {}, 0
+
+    def add(self, parts, what, name=None):
+        self.count += 1
+        mark = "[%s %d%s]" % ("picture" if what == "picture" else "file", self.count, ": " + name if name else "")
+        self.held[mark] = parts
+        return mark
+
+    def file(self, path):
+        parts, what = attach(path)
+        return self.add(parts, what, os.path.basename(path)), what
+
+    def paste(self):
+        """Take the clipboard. Returns what belongs in the message line."""
+        c = clipboard()
+        if c[0] == "picture":
+            return self.add([picture(c[1], c[2])], "picture")
+        if c[0] == "files":
+            return " ".join(self.file(f)[0] for f in c[1])
+        return c[1]
+
+    def message(self, text):
+        """The message for `text`: the attachments whose marker is still in it, then the text."""
+        parts = []
+        for mark, p in self.held.items():
+            if mark in text:
+                parts += [{"type": "text", "text": mark}] + p
+        return parts + [{"type": "text", "text": text}] if parts else text
+
+
+def dropped(text):
+    """Files dragged or pasted into a one-line message: [(text to replace, path)]."""
+    if "\n" in text:
+        return []
+    real = lambda p: urllib.parse.unquote(p[7:]) if p.startswith("file:///") else os.path.expanduser(p)
+    if re.match(r"(/|~/|file:///)", text) and os.path.isfile(real(text)):
+        return [(text, real(text))]
+    out = [(m.group(0), real(m.group(1))) for m in re.finditer(r"'((?:/|~/)[^']+)'", text)]
+    out += [(m.group(0), real(m.group(0))) for m in
+            re.finditer(r"(?<!\S)(?:/|~/|file:///)\S+\.(?:png|jpe?g|webp|gif|bmp|tiff?|pdf)(?!\S)", text, re.I)]
+    return [(a, p) for a, p in out if os.path.isfile(p)]
+
+
+def setup_keys(files):
+    """Key bindings and Tab completion. Returns whether Ctrl+V can paste, which needs GNU readline."""
+    try:
+        import readline
+    except ImportError:
+        return False
+    readline.set_completer_delims(" \t\n")
+    found = []
+
+    def complete(text, state):
+        if state == 0:
+            found.clear()
+            try:
+                if text.endswith(CLIP):
+                    before = text[:-len(CLIP)]
+                    try:
+                        found.append(before + (" " if before else "") + files.paste() + " ")
+                    except RuntimeError as e:
+                        found.append("%s%s%s] " % (before + " " if before else "", NO_PASTE, e))
+                elif readline.get_line_buffer().startswith("/") and readline.get_begidx() == 0:
+                    found.extend(c + " " for c in CHAT_COMMANDS if c.startswith(text))
+                    if "/" in text[1:]:
+                        found.extend(paths(text))
+                elif text[:1] in ("/", "~", ".") or readline.get_line_buffer().startswith("/file "):
+                    found.extend(paths(text))
+            except OSError:
+                pass
+        return found[state] if state < len(found) else None
+
+    def paths(text):
+        full = os.path.expanduser(text)
+        return [text + p[len(full):] + ("/" if os.path.isdir(p) else "") for p in sorted(glob.glob(glob.escape(full) + "*"))]
+
+    readline.set_completer(complete)
+    if "libedit" in (readline.__doc__ or ""):
+        readline.parse_and_bind("bind ^I rl_complete")
+        return False
+    else:
+        for b in ("set enable-bracketed-paste on", "set bind-tty-special-chars off", "set bell-style none", "tab: complete",
+                  r'"\C-x\C-v": complete', r'"\C-v": "%s\C-x\C-v"' % CLIP, r'"\e\C-m": "\C-q\C-j"'):
+            readline.parse_and_bind(b)
+        return True
+
+
+def forget(s, interrupted=False):
+    """Make the server drop what it remembers of finished chats. True when it did."""
+    ok = False
+    for wait in ((0, 2) if interrupted else (0,)):   # a stopped answer is put away one step later
+        time.sleep(wait)
+        try:
+            req = urllib.request.Request("http://127.0.0.1:%d/reset_prefix_cache" % s["port"], b"", method="POST")
+            with urllib.request.urlopen(req, timeout=15) as r:
+                ok = r.status == 200
+        except OSError:
+            ok = False
+    return ok
+
+
+def need_server(s):
+    if not healthy(s):
+        die("the server is still loading; see: radiance status" if is_active() else "the server is not running. Start it: radiance start")
+
+
+def cmd_chat(a):
+    s = load()
+    need_server(s)
+    if not sys.stdin.isatty():
+        die("chat needs a terminal. For scripts: radiance run \"question\"", 2)
+    files, waiting = Attachments(), []
+    try:
+        for f in a.files:
+            mark, what = files.file(f)
+            waiting.append(mark)
+            print("attached %s (%s)" % (mark, what))
+    except RuntimeError as e:
+        die(str(e))
+    can_paste = setup_keys(files)
+    limit = model_cfg(s)["max-model-len"]
+    think, history, interrupted = not a.no_think, [], False
+
+    def leave(*_):                   # closing the window or a kill ends the chat like /exit
+        raise SystemExit(0)
+    for sig in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(sig, leave)
+
+    print("Nothing is saved. /help for help.")
+    if not can_paste:
+        note("this Python has no GNU readline, so Ctrl+V cannot paste pictures. Use /file, or run it with /usr/bin/python3")
+    try:
+        while True:
+            try:
+                text = input("\n>>> ").strip()
+            except EOFError:
+                print()
+                return
+            except KeyboardInterrupt:
+                print("\n(Ctrl+D or /exit leaves)")
+                continue
+            if CLIP in text or NO_PASTE in text:
+                print("not sent, a paste in it failed. Press Up to edit the message")
+                continue
+            word, _, rest = text.partition(" ")
+            if not text:
+                continue
+            if word == "/exit":
+                return
+            if word == "/help":
+                print(CHAT_HELP)
+            elif word == "/think":
+                think = not think
+                print("thinking " + ("on" if think else "off"))
+            elif word == "/clear":
+                history, waiting, files.held = [], [], {}
+                forget(s, interrupted)
+                print("new chat")
+                interrupted = False
+            elif word == "/file":
+                try:
+                    rest = rest.strip()
+                    if not rest:
+                        raise RuntimeError("write it as: /file ~/Documents/report.pdf")
+                    hit = dropped(rest)
+                    waiting.append(files.file(hit[0][1] if hit else rest.strip("'\"").replace("\\ ", " "))[0])
+                    print("attached " + waiting[-1])
+                except RuntimeError as e:
+                    print(e)
+            elif re.fullmatch(r"/[a-z]+", word) and not os.path.exists(word):
+                print("unknown command; /help lists them")
+            else:
+                try:
+                    for old, path in dropped(text):
+                        mark, what = files.file(path)
+                        text = text.replace(old, mark)
+                        print("attached %s (%s)" % (mark, what))
+                except RuntimeError as e:
+                    print(e)
+                    continue
+                if text in files.held:                 # only a file so far
+                    waiting.append(text)
+                    continue
+                if waiting:
+                    text = " ".join(waiting) + "\n" + text
+                history.append({"role": "user", "content": files.message(text)})
+                try:
+                    answer, thought, t = stream(s, history, think, True)
+                    msg = {"role": "assistant", "content": answer}
+                    if thought:
+                        msg["reasoning_content"] = thought   # the template keeps it, so the cache still matches
+                    history.append(msg)
+                    waiting = []
+                    speed(t, limit)
+                except KeyboardInterrupt:
+                    history.pop()
+                    interrupted = True
+                    print("(stopped; that message is not kept)")
+                except RuntimeError as e:
+                    history.pop()
+                    print(e)
+    finally:
+        for sig in (signal.SIGHUP, signal.SIGTERM):
+            signal.signal(sig, signal.SIG_IGN)       # finish the clean-up
+        done = forget(s, interrupted)
+        try:
+            print("chat deleted" if done else "chat closed, but the server did not confirm the deletion; radiance restart clears it")
+        except OSError:
+            pass                     # the window is gone
+
+
+def cmd_run(a):
+    """One question, no memory: nothing is written to disk and the server forgets it afterwards."""
+    s = load()
+    need_server(s)
+    try:
+        pics = [image_part(p) for p in a.image or []]
+    except RuntimeError as e:
+        die(str(e))
+    interrupted = True               # until the whole answer has arrived
+    try:
+        text = " ".join(a.text)
+        content = pics + [{"type": "text", "text": text}] if pics else text
+        t = stream(s, [{"role": "user", "content": content}], not a.no_think, sys.stdout.isatty())[2]
+        interrupted = False
+        speed(t)
+    except RuntimeError as e:
+        die(str(e))
+    except KeyboardInterrupt:
+        sys.exit(130)
+    finally:
+        forget(s, interrupted)
+
+
+# ---------------------------------------------------------------- speed
+
+PROMPTS = [
+    "Write a Python class implementing an LRU cache with TTL expiry, type hints and unit tests.",
+    "Return only a JSON array of 12 fictional employees with name, role, city, salary and three skills each.",
+    "Explain to a curious adult how tides work and why there are two high tides a day.",
+    "A tank fills in 6 h by pipe A and 9 h by pipe B, and drains in 12 h by pipe C. All open: how long to fill? Show steps.",
+]
+
+
+def filler(tokens):
+    """Text no cache has seen, close to `tokens` tokens long."""
+    words = "river ledger copper window signal garden engine paper mountain bridge winter circuit".split()
+    n = uuid.uuid4().int
+    out = []
+    for i in range(int(tokens / 1.15)):
+        n = (n * 6364136223846793005 + 1442695040888963407) % (1 << 64)
+        out.append(words[(n >> 33) % len(words)])
+    return "Notes %s: %s.\n\nReply with the single word OK." % (uuid.uuid4(), " ".join(out))
+
+
+def measure(s, reps=2, long_tokens=16000):
+    """(decode tok/s, prefill tok/s, draft acceptance), after an unmeasured warm-up round."""
+    toks = ms = drafted = accepted = 0
+    for rep in range(reps + 1):
+        for i, p in enumerate(PROMPTS):
+            t = chat(s, p, max_tokens=384, seed=100 * rep + i)["timings"]
+            if rep:
+                toks += max(t["predicted_n"] - 1, 0)
+                ms += t["predicted_ms"]
+                drafted += t.get("draft_n", 0)
+                accepted += t.get("draft_n_accepted", 0)
+    pt = pm = 0
+    for rep in range(3):
+        t = chat(s, filler(long_tokens), max_tokens=4, chat_template_kwargs={"enable_thinking": False})["timings"]
+        if rep and t["prompt_ms"]:
+            pt += t["prompt_n"]
+            pm += t["prompt_ms"]
+    return toks * 1000 / ms, pt * 1000 / pm if pm else 0.0, accepted / drafted if drafted else 0.0
+
+
+def line(name, m):
+    print("%-30s decode %6.1f tok/s   prefill %6.0f tok/s   drafts accepted %3.0f%%"
+          % (name, m[0], m[1], 100 * m[2]), flush=True)
+
+
+def cmd_bench(a):
+    s = load()
+    if not healthy(s):
+        die("the server is not running. Start it: radiance start")
+    print("measuring, this takes a few minutes")
+    line("this server" if is_active() else "the other server on this port", measure(s))
+
+
+def tune_groups(s):
+    """[[(name, overrides)]]; a winner is kept before the next group runs."""
+    depths = {"dflash2": (1, 3, 7), "mtp": (1, 2, 3, 4), "none": ()}[s["info"]["drafter"]]   # DFlash2: depth+1 must be a power of 2
+    if not depths:
+        return []
+    return [[("draft depth %d" % d, {"num-speculative-tokens": d}) for d in depths],
+            [("coupled drafts", {"draft-coupling": "on", "draft-verify": "traversal"})],
+            [("suffix drafts", {"draft-suffix": "on"})]]
+
+
+def better(new, old):
+    """At least 3% faster at writing, without losing 3% at reading."""
+    return new[0] >= 1.03 * old[0] and new[1] >= .97 * old[1]
+
+
+def cmd_tune(a):
+    s = load()
+    print("Each test restarts the server. Leave the PC alone meanwhile: music, monitors and browsers change the numbers.")
+    print("A change is kept only when it is at least 3% faster twice in a row.\n")
+    log = []
+
+    def trial(t, name):
+        save(t)
+        err = start(t, quiet=True)
+        if err:
+            why = [l for l in err.splitlines() if re.search(r"error|refus|cannot|fit", l, re.I)]
+            print("%-30s does not start: %s" % (name, (why or ["no reason given"])[0][:110]))
+            return None
+        m = measure(t)
+        line(name, m)
+        log.append({"name": name, "decode": m[0], "prefill": m[1]})
+        return m
+
+    good = json.loads(json.dumps(s))
+    try:
+        best = trial(good, "now")
+        if not best:
+            die("the current settings do not start")
+        for group in tune_groups(s):
+            win = None
+            for name, ov in group:
+                now = model_cfg(good)
+                if all(now.get(k) == v for k, v in ov.items()):
+                    continue                         # already set
+                t = json.loads(json.dumps(good))
+                t["overrides"].update(ov)
+                m = trial(t, name)
+                if m and better(m, best) and (win is None or m[0] > win[1][0]):
+                    win = (name, m, t)
+            if win:                                  # measure both once more, one right after the other
+                old, new = trial(good, "  again: without it"), trial(win[2], "  again: " + win[0])
+                if old and new and better(new, old):
+                    print("  -> keeping " + win[0])
+                    best, good = new, win[2]
+                else:
+                    print("  -> not kept, it was chance")
+                    best = old or best
+    finally:
+        save(good)
+        with open(state(s, TUNED), "w") as f:
+            json.dump(log, f, indent=2)
+        err = start(good, quiet=True)
+    if good["overrides"] == s["overrides"]:
+        print("\nnothing changed: your settings were already the fastest")
+    else:
+        print("\nchanged: " + ", ".join("%s=%s" % kv for kv in good["overrides"].items() if s["overrides"].get(kv[0]) != kv[1]))
+    if err:
+        die("the final restart failed:\n" + err)
+
+
+def cmd_learn(a):
+    s = load()
+    if is_active():
+        stop()                      # the counts are written at shutdown
+    if not os.path.exists(state(s, STATS)):
+        die("no expert statistics yet; use the model for a while first")
+    with open(state(s, STATS)) as f:
+        json.load(f)                # refuse a half-written file
+    shutil.copy2(state(s, STATS), state(s, PROFILE))
+    save(s)
+    print("placement now follows your own usage; restarting")
+    cmd_start(a)
+
+
+# ---------------------------------------------------------------- leftovers
+
+def ask(question):
+    try:
+        return input(question + " [y/N] ").strip().lower() in ("y", "yes")
+    except EOFError:
+        print()
+        return False
+
+
+def size(path):
+    files = [path] if os.path.isfile(path) else [d + "/" + f for d, _, fs in os.walk(path) for f in fs]
+    n = sum(os.path.getsize(f) for f in files)
+    return gib(n) if n >= GIB else "%.1f MiB" % (n / MIB) if n >= MIB else "%d KiB" % -(-n // 1024)
+
+
+def leftovers(s):
+    """[(what it is, how to delete it)] for every place where files of this tool can build up."""
+    out = []
+
+    def file(path, what):
+        def delete():
+            if os.path.isdir(path):
+                shutil.rmtree(path)
+            elif os.path.exists(path):          # saving the settings may have replaced it meanwhile
+                os.remove(path)
+        out.append(("%s: %s (%s)" % (what, path.replace(HOME, "~"), size(path)), delete))
+
+    def docker_thing(what, *args):
+        def delete():
+            r = docker(*args)
+            if r.returncode:
+                raise OSError(r.stderr.strip())
+        out.append((what, delete))
+
+    def forget_model(path):
+        s["others"].pop(path)
+        save(s)
+        shutil.rmtree(STATE + "/" + state_name(path), ignore_errors=True)
+
+    for path in s["others"]:
+        if not os.path.exists(path):
+            away = "" if os.path.isdir(os.path.dirname(path)) else "; is its drive connected?"
+            out.append(("settings and counts of a model that is gone: %s%s" % (path.replace(HOME, "~"), away),
+                        lambda path=path: forget_model(path)))
+    known = {state_name(p) for p in [model_path(s), *s["others"]]}
+    for path in sorted(glob.glob(STATE + "/*")):
+        if os.path.basename(path) not in known:
+            file(path, "counts no model uses")
+    for path in (SETTINGS + ".tmp", YAML + ".tmp"):
+        if os.path.exists(path):
+            file(path, "half-written file")
+    for path in sorted(glob.glob(tempfile.gettempdir() + "/radiance-*")):
+        # only a folder of `edit` or of a scanned PDF, and not one in use right now
+        if re.fullmatch(r"radiance-[a-z0-9_]{8}", os.path.basename(path)) and os.path.isdir(path) \
+                and os.stat(path).st_uid == os.getuid() and time.time() - os.stat(path).st_mtime > 3600 \
+                and all(re.fullmatch(r"\.?config\.yaml.*|p.*\.png", f) for f in os.listdir(path)):
+            file(path, "temporary folder after a crash")
+    rows = lambda *args: [l.split("\t") for l in docker(*args).stdout.splitlines()]
+    for cid, name, image, state_ in rows("ps", "-a", "--format", "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.State}}"):
+        if re.match(r"radiance(:|$)", image) and state_ in ("exited", "dead"):
+            docker_thing("stopped container: %s, from %s" % (name, image), "rm", cid)
+    images = rows("images", "radiance", "--format", "{{.ID}}\t{{.Repository}}:{{.Tag}}\t{{.Size}}")
+    now = [i for i, name, _ in images if name in (s["image"], s["image"] + ":latest")]
+    for iid, name, big in images if now else []:     # without the current image, none of them is surely old
+        if iid not in now:
+            docker_thing("Docker image not in use: %s (%s)" % (name, big), "rmi", iid if name.endswith("<none>") else name)
+    return out
+
+
+def cmd_clear(a):
+    """Go through everything that built up, one question each. Settings and models in use stay."""
+    s = load()
+    can_ask, found = a.yes or sys.stdin.isatty(), leftovers(s)
+    learned = [f for f in (state(s, STATS), state(s, PROFILE), state(s, TUNED)) if os.path.exists(f)]
+
+    def forget_learned():
+        was_up = is_active()
+        if was_up:
+            print("stopping the server, it keeps its own copy of the counts")
+            stop()                  # it writes the counts once more, so delete after this
+        for f in (STATS, PROFILE, TUNED):
+            if os.path.exists(state(s, f)):
+                os.remove(state(s, f))
+        save(s)                     # the config no longer names a learned placement
+        if was_up:
+            cmd_start(a)
+
+    if learned:
+        found.append(("in use, not a leftover: what counting, learn and tune recorded about %s" % s["model"], forget_learned))
+    failed = False
+    for what, delete in found:
+        print(what)
+        if a.yes or can_ask and ask("  delete it?"):
+            try:
+                delete()
+                print("  deleted")
+            except OSError as e:
+                failed = True
+                print("  could not delete it: %s" % e)
+    if not found:
+        print("nothing to clear")
+    elif not can_ask:
+        print("\nnothing was deleted. Run it in a terminal to choose, or add --yes to delete all of these")
+    sys.exit(1 if failed else 0)
+
+
+# ---------------------------------------------------------------- other apps
+
+def app_lines(app, url, ctx, vision):
+    """([(file, lines to paste)], hints) for one app. `url` has no /v1 at the end."""
+    out, v1, name = min(16384, ctx // 4), url + "/v1", "%s (radiance, local)" % MODEL_ID
+    see = ["text", "image"] if vision else ["text"]
+    free = {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}
+    js = lambda d: json.dumps(d, indent=2)
+    if app == "claude-code":
+        models = ("ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                  "ANTHROPIC_DEFAULT_HAIKU_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL")
+        return [("~/.claude/settings.json", js({"env": {
+            "ANTHROPIC_BASE_URL": url, "ANTHROPIC_AUTH_TOKEN": "radiance-local", "ANTHROPIC_API_KEY": "",
+            **{k: MODEL_ID for k in models},
+            "CLAUDE_CODE_MAX_CONTEXT_TOKENS": str(ctx), "CLAUDE_CODE_MAX_OUTPUT_TOKENS": str(min(8192, ctx // 4)),
+            "API_TIMEOUT_MS": "1200000", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+            "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1"}}))], [
+            "In that file they switch every Claude Code session to the local model.",
+            "To choose each time, paste them into a new file instead and start: claude --settings FILE"]
+    if app == "opencode":
+        return [("~/.config/opencode/opencode.json", js({
+            "$schema": "https://opencode.ai/config.json", "model": "radiance/" + MODEL_ID,
+            "providers": {"radiance": {
+                "name": "radiance (local)", "package": "@opencode/ai/providers/openai-compatible",
+                "settings": {"baseURL": v1, "apiKey": "radiance-local"},
+                "models": {MODEL_ID: {
+                    "name": name, "capabilities": {"tools": True, "input": see, "output": ["text"]},
+                    "compatibility": {"reasoningField": "reasoning_content"},
+                    "limit": {"context": ctx, "input": ctx - out, "output": out}}}}}}))], []
+    if app == "codex":
+        return [("~/.codex/config.toml", """model = "%s"
+model_provider = "radiance"
+model_context_window = %d
+
+[model_providers.radiance]
+name = "radiance (local)"
+base_url = "%s"
+wire_api = "responses"
+stream_idle_timeout_ms = 600000
+
+[model_providers.radiance.capabilities]
+remote_compaction = "unsupported\"""" % (MODEL_ID, ctx, v1))], [
+            "The first three lines go at the top of the file, above every [section].",
+            'Codex says "Model metadata not found" at each start. That is harmless.']
+    if app == "cline":
+        return [("Cline's settings in VS Code, not a file", """API Provider         OpenAI Compatible
+Base URL             %s
+API Key              radiance-local
+Model ID             %s
+Context Window Size  %d
+Max Output Tokens    %d
+Supports Images      %s""" % (v1, MODEL_ID, ctx, out, "on" if vision else "off"))], []
+    if app == "omp":
+        return [("~/.omp/agent/models.yml", """providers:
+  radiance:
+    baseUrl: %s
+    api: openai-completions
+    auth: none
+    compat:
+      supportsDeveloperRole: false
+    models:
+      - id: %s
+        name: %s
+        reasoning: true
+        input: [%s]
+        contextWindow: %d
+        maxTokens: %d
+        cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0}""" % (v1, MODEL_ID, name, ", ".join(see), ctx, out)),
+                ("~/.omp/agent/config.yml", "modelRoles:\n  default: radiance/" + MODEL_ID)], []
+    if app == "pi":
+        return [("~/.pi/agent/models.json", js({"providers": {"radiance": {
+            "baseUrl": v1, "api": "openai-completions", "apiKey": "radiance-local",
+            "compat": {"supportsDeveloperRole": False, "supportsReasoningEffort": False},
+            "models": [{"id": MODEL_ID, "name": name, "reasoning": True, "input": see,
+                        "contextWindow": ctx, "maxTokens": out, "cost": free}]}}})),
+                ("~/.pi/agent/settings.json", js({"defaultProvider": "radiance", "defaultModel": MODEL_ID}))], []
+    if app == "hermes":
+        return [("~/.hermes/config.yaml", """model:
+  default: %s
+  provider: custom
+  base_url: %s
+  api_key: radiance-local
+  context_length: %d""" % (MODEL_ID, v1, ctx))], ["Hermes needs a context of at least 64000."] if ctx < 64000 else []
+    return [("~/.openclaw/openclaw.json", js({              # openclaw
+        "models": {"mode": "merge", "providers": {"radiance": {
+            "baseUrl": v1, "apiKey": "radiance-local", "api": "openai-completions",
+            "models": [{"id": MODEL_ID, "name": name, "reasoning": True, "input": see, "contextWindow": ctx,
+                        "contextTokens": ctx * 7 // 10,      # it counts up to 30% more tokens than the server
+                        "maxTokens": out, "cost": free}]}}},
+        "agents": {"defaults": {"model": {"primary": "radiance/" + MODEL_ID}}}}))], []
+
+
+APPS = {"claude-code": "Claude Code", "codex": "Codex CLI", "opencode": "OpenCode", "cline": "Cline", "omp": "oh-my-pi",
+        "pi": "pi", "hermes": "Hermes Agent", "openclaw": "OpenClaw"}
+
+
+def cmd_connect(a):
+    """Print what to paste into another app's settings. Writes nothing."""
+    if not a.app:
+        print("\n".join("%-12s  %s" % x for x in APPS.items()) + "\n\nShow the lines for one: radiance connect claude-code")
+        return
+    s = load()
+    pastes, hints = app_lines(a.app, "http://127.0.0.1:%d" % s["port"], model_cfg(s)["max-model-len"], s["info"]["vision"])
+    for where_, text in pastes:
+        print("Paste into %s:\n\n%s\n" % (where_, text))
+    if a.app != "cline":
+        hints = ["If the file already has settings, add these to them; nothing was written for you."] + hints
+    print("\n".join(hints + ["Changed the port or context size later? Run this again and paste the new lines."]))
+
+
+# ---------------------------------------------------------------- settings
+
+def cmd_config(a):
+    s = load()
+    if a.action == "keys":
+        r = tool(s, "radiance", "--help")
+        print(r.stdout or r.stderr)
+        return
+    if a.action is None:
+        print("# %s\n%s" % (YAML, read(YAML)))
+        return
+    old = json.loads(json.dumps(s))
+    if a.action == "reset":
+        s["overrides"], s["top"], s["port"] = {}, {}, PORT
+    sections = {k: sec for sec, k in parse_yaml(render(s)) if sec != "models"}
+    for item in getattr(a, "items", []):
+        k, sep, v = item.partition("=")
+        if k in sections and (sep or a.action == "unset"):          # server, memory or scheduler
+            now = parse_yaml(render(s))
+            new = {at: x for at, x in now.items() if at != (sections[k], k)}
+            if a.action == "set":
+                try:
+                    new[sections[k], k] = json.loads(v)
+                except ValueError:
+                    new[sections[k], k] = v
+            elif "%s.%s" % (sections[k], k) not in s.get("top", {}) and (k != "port" or s["port"] == PORT):
+                die("%s is not changed from its default" % k)
+            try:
+                s = edited(s, now, new)
+            except RuntimeError as e:
+                die("refused, nothing changed: %s" % e)
+            continue
+        if a.action == "unset":
+            if item not in s["overrides"]:
+                die("%s is not changed from its default" % item)
+            del s["overrides"][item]
+            continue
+        if not sep or not k:
+            die("write it as KEY=VALUE, for example: radiance config set kv-cache-dtype=i6r", 2)
+        try:
+            v = json.loads(v)
+        except ValueError:
+            pass
+        s["overrides"][k] = v
+    err = save_checked(s, old)
+    if err:
+        die("refused, nothing changed: " + err)
+    print("saved" + ("; apply it with: radiance restart" if is_active() else ""))
+
+
+EDIT_NOTE = """# Save and close to apply. radiance checks it first; a refused value changes nothing.
+# Delete a line to go back to its default. Your own comments are not kept.
+"""
+
+
+def yaml_value(text):
+    """One plain value, without a comment behind it. None when there is no value."""
+    if text[:1] == '"':
+        v, end = json.JSONDecoder().raw_decode(text)
+        rest = text[end:]
+    elif text[:1] == "'":
+        m = re.match(r"'((?:[^']|'')*)'", text)
+        if not m:
+            raise ValueError
+        v, rest = m.group(1).replace("''", "'"), text[m.end():]
+    else:
+        text = re.sub(r"(^|\s+)#.*$", "", text).strip()
+        if text[:1] and text[0] in "[{|>&*!":
+            raise ValueError
+        try:
+            return (json.loads(text),) if text else None
+        except ValueError:
+            return (text,)
+    if not re.fullmatch(r"\s*|\s+#.*", rest):
+        raise ValueError
+    return (v,)
+
+
+def parse_yaml(text):
+    """{(section, key): value} of a file laid out like render() does it. Not a general YAML reader."""
+    out, section = {}, None
+    for n, l in enumerate(text.splitlines(), 1):
+        if not l.strip() or l.lstrip().startswith("#"):
+            continue
+        m = re.fullmatch(r"( *)([\w.-]+):(?:\s+(.*))?", l.rstrip())
+        if not m:
+            raise RuntimeError("line %d: write it as KEY: VALUE" % n)
+        depth, key = len(m.group(1)), m.group(2)
+        try:
+            v = yaml_value(m.group(3) or "")
+        except ValueError:
+            raise RuntimeError("line %d: only plain values work here. For more, use your own file: radiance --config FILE.yaml" % n)
+        if depth == 0 and v is None:
+            section = key
+        elif section == "models" and depth == 2 and v is None:
+            if key != MODEL_ID:
+                raise RuntimeError("line %d: the model's name here is always %s" % (n, MODEL_ID))
+        elif section and depth == (4 if section == "models" else 2):
+            if v is None:
+                raise RuntimeError("line %d: %s has no value" % (n, key))
+            out[section, key] = v[0]
+        else:
+            raise RuntimeError("line %d: check the spaces at the start" % n)
+    return out
+
+
+def edited(s, before, after):
+    """The settings `s` with the differences between two parsed files put in."""
+    t = json.loads(json.dumps(s))
+    top = t.setdefault("top", {})
+    for section, key in sorted(before.keys() | after.keys()):
+        at, gone = (section, key), (section, key) not in after
+        v = after.get(at)
+        if not gone and at in before and scalar(v) == scalar(before[at]):
+            continue
+        if at == ("server", "host"):
+            raise RuntimeError("host stays 127.0.0.1, so only this computer can reach the server")
+        if at == ("models", "model"):
+            raise RuntimeError("switch the model with: radiance use MODEL")
+        if at == ("server", "port"):
+            if not gone and (type(v) is not int or not 0 < v < 65536):
+                raise RuntimeError("port must be a number from 1 to 65535")
+            t["port"] = PORT if gone else v
+        elif section == "models":
+            if gone:
+                t["overrides"].pop(key, None)
+            else:
+                t["overrides"][key] = v
+        elif gone:
+            top.pop("%s.%s" % at, None)
+        else:
+            top["%s.%s" % at] = v
+    return t
+
+
+def cmd_edit(a):
+    """Edit a copy of the config; its changes become settings, so later saves keep them."""
+    if not sys.stdin.isatty():
+        die("edit needs a terminal. For scripts: radiance config set KEY=VALUE", 2)
+    s = load()
+    editor = shlex.split(os.environ.get("VISUAL") or os.environ.get("EDITOR") or "") or \
+        [e for e in ("nano", "vim", "vi") if shutil.which(e)][:1]
+    if not editor:
+        die("no text editor found. Name yours: EDITOR=nano radiance edit")
+    text = EDIT_NOTE + render(s).split("\n", 1)[1]
+    with tempfile.TemporaryDirectory(prefix="radiance-") as d:
+        path = d + "/config.yaml"
+        with open(path, "w") as f:
+            f.write(text)
+        while True:
+            try:
+                if subprocess.call(editor + [path]):
+                    die("the editor reported a problem, nothing changed")
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    t = edited(s, parse_yaml(text), parse_yaml(f.read()))
+                if render(t) == render(s):
+                    return print("nothing changed")
+                err = save_checked(t, s)
+            except OSError as e:
+                die("cannot open the editor %s: %s" % (editor[0], e.strerror))
+            except RuntimeError as e:
+                err = str(e)
+            if not err:
+                break
+            print("refused, nothing changed: " + err)
+            try:
+                input("Enter opens it again, Ctrl+C drops your edit ")
+            except (KeyboardInterrupt, EOFError):
+                print()
+                sys.exit(1)
+    print("saved" + ("; apply it with: radiance restart" if is_active() else ""))
+
+
+# ---------------------------------------------------------------- doctor
+
+def cmd_doctor(a):
+    bad = [0]
+
+    def rep(level, what, fix=""):
+        print("%-5s %s" % (level, what) + ("\n        fix: " + fix if fix else ""))
+        bad[0] += level == "BAD"
+
+    s = json.load(open(SETTINGS)) if os.path.exists(SETTINGS) else None
+    c = card()
+    if not c:
+        return rep("BAD", "no AMD card visible")
+    vram, vis = int(read(c + "/mem_info_vram_total", "0")), int(read(c + "/mem_info_vis_vram_total", "0"))
+    if vis * 10 < vram * 9:
+        rep("BAD", "Resizable BAR is off: the CPU sees %d MiB of %d MiB of VRAM" % (vis // MIB, vram // MIB),
+            "BIOS: Above 4G Decoding ON, Re-Size BAR ON, CSM OFF")
+    else:
+        rep("ok", "Resizable BAR on")
+    used = int(read(c + "/mem_info_vram_used", "0"))
+    if s is None or not is_active():
+        rep("note" if used > 500 * MIB else "ok", "%d MiB of VRAM used by the desktop" % (used // MIB),
+            "if your processor has its own graphics, plug the monitor into the motherboard" if used > 500 * MIB else "")
+    if not os.path.exists("/dev/kfd"):
+        rep("BAD", "/dev/kfd is missing: the amdgpu driver offers no compute", "update the kernel and reboot")
+    if read("/sys/module/amdgpu/parameters/cwsr_enable") == "0":
+        rep("BAD", "amdgpu.cwsr_enable=0: radiance refuses to run", "remove that kernel option")
+    widths, d = [], os.path.realpath(c)          # the card's own switch hides the slot, so walk up to it
+    while d != "/":
+        w = read(d + "/current_link_width")
+        if w.isdigit() and int(w):
+            widths.append(int(w))
+        d = os.path.dirname(d)
+    if widths:
+        rep("ok" if min(widths) == 16 else "BAD", "PCIe slot runs at x%d" % min(widths),
+            "" if min(widths) == 16 else "reseat the card or check the riser")
+    epp = read("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")
+    gov = read("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
+    fast = gov == "performance" or epp == "performance"
+    rep("ok" if fast else "note", "CPU governor %s / %s" % (gov or "?", epp or "?"),
+        "" if fast else "choose Performance in your desktop's power settings")
+    if "[never]" in read("/sys/kernel/mm/transparent_hugepage/enabled"):
+        rep("note", "transparent huge pages are off", "echo madvise | sudo tee /sys/kernel/mm/transparent_hugepage/enabled")
+    ram, avail = meminfo("MemTotal"), meminfo("MemAvailable")
+    rep("ok", "RAM %.1f GiB, %.1f GiB available" % (ram / GIB, avail / GIB))
+    if s:
+        path = os.path.join(s["models_dir"], s["model"])
+        if docker("image", "inspect", s["image"]).returncode:
+            rep("BAD", "the Docker image %s is missing or docker needs sudo" % s["image"], "docker images")
+        if not s["info"]["vision"]:
+            rep("note", "this model file cannot read pictures")
+        dev = run(["findmnt", "-no", "SOURCE", "-T", path]).stdout
+        if dev.strip() and "nvme" not in dev and "/dev/mapper" not in dev:
+            rep("note", "the model is not on an NVMe drive (%s)" % dev.strip(), "move it to your NVMe drive")
+        old = len(leftovers(dict({"others": {}}, **s)))
+        rep("note" if old else "ok", "%d leftover(s) of this tool" % old, "radiance clear" if old else "")
+    print("\n%s" % ("%d problem(s) to fix first" % bad[0] if bad[0] else "nothing blocking"))
+    sys.exit(1 if bad[0] else 0)
+
+
+# ---------------------------------------------------------------- command line
+
+def passthrough(argv):
+    """radiance --config FILE ...: the image's own program, with the real path of the file."""
+    s = {}
+    if os.path.exists(SETTINGS):
+        with open(SETTINGS) as f:
+            s = json.load(f)
+    s.setdefault("image", None)
+    s["image"] = s["image"] or pick_image()
+    s.setdefault("models_dir", next((os.path.dirname(m) for m in models()), CONF))
+    os.makedirs(CONF, exist_ok=True)
+    os.makedirs(STATE, exist_ok=True)
+    out, mounts, take = [], [], False
+    for x in argv:
+        key, sep, val = x.partition("=")
+        if take or (key == "--config" and sep):
+            p = os.path.realpath(os.path.expanduser(x if take else val))
+            if not os.path.isfile(p):
+                die("no such file: " + p)
+            mounts = ["-v", p + ":" + p + ":ro,z"]          # the one file, never its folder
+            out += [p] if take else ["--config", p]
+            take = False
+            continue
+        out.append(x)
+        take = x == "--config"
+    if take:
+        die("--config needs a file", 2)
+    if s["models_dir"] != "/models":                        # the file may use either path
+        mounts += ["-v", s["models_dir"] + ":" + s["models_dir"] + ":ro,z"]
+    tty = ["-t"] if sys.stdout.isatty() else []
+    os.execvp("docker", ["docker", "run", "--rm", *tty, *box_args(s), *mounts, s["image"], *out])
+
+
+COMPLETION = r"""# bash completion for radiance
+_radiance() {
+    local cur=${COMP_WORDS[COMP_CWORD]} cmd=${COMP_WORDS[1]} prev=${COMP_WORDS[COMP_CWORD-1]}
+    if [ "$COMP_CWORD" -eq 1 ]; then
+        COMPREPLY=($(compgen -W "@CMDS@ --config --help --version" -- "$cur")); return
+    fi
+    case "$prev" in --image|--config) compopt -o filenames; COMPREPLY=($(compgen -f -- "$cur")); return;; esac
+    case "$cmd" in
+        use|show) COMPREPLY=($(compgen -W "$(radiance _models 2>/dev/null)" -- "$cur"));;
+        config)   [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=($(compgen -W "set unset reset keys" -- "$cur"));;
+        chat)     compopt -o filenames; COMPREPLY=($(compgen -f -- "$cur"));;
+        run)      COMPREPLY=($(compgen -W "--image --no-think" -- "$cur"));;
+        clear)    COMPREPLY=($(compgen -W "--yes" -- "$cur"));;
+        connect)  COMPREPLY=($(compgen -W "@APPS@" -- "$cur"));;
+        logs)     COMPREPLY=($(compgen -W "-f --follow --tail" -- "$cur"));;
+    esac
+}
+complete -F _radiance radiance
+"""
+
+
+def parser():
+    p = argparse.ArgumentParser(prog="radiance", add_help=False)
+    sub = p.add_subparsers(dest="cmd", metavar="COMMAND")
+
+    def add(name, fn, text, **kw):
+        q = sub.add_parser(name, description=text, **kw)
+        q.set_defaults(fn=fn)
+        return q
+
+    add("start", cmd_start, "Start the server in the background and wait until it is ready.")
+    add("stop", cmd_stop, "Stop the server and free its VRAM and RAM.")
+    add("restart", cmd_start, "Stop the server and start it with the current config.")
+    add("status", cmd_status, "Show the server, model and memory. Exit code 0: running, 3: not running.")
+    q = add("logs", cmd_logs, "Show the server's log.")
+    q.add_argument("-f", "--follow", action="store_true", help="keep showing new lines")
+    q.add_argument("-n", "--tail", type=int, default=200, metavar="N", help="lines to show (default 200)")
+    add("serve", cmd_serve, "Run the server in this terminal until Ctrl+C.")
+    q = add("run", cmd_run, "Ask one question. Nothing is remembered: every run starts fresh. To talk back and forth use: radiance chat")
+    q.add_argument("text", nargs="+", metavar="QUESTION")
+    q.add_argument("-i", "--image", action="append", metavar="FILE", help="add a picture (repeatable)")
+    q.add_argument("--no-think", action="store_true", help="answer at once, without thinking first")
+    q = add("chat", cmd_chat, "Chat in the terminal. Paste pictures with Ctrl+V, drag files in. The chat is deleted when you leave.")
+    q.add_argument("files", nargs="*", metavar="FILE", help="attach files to the first message")
+    q.add_argument("--no-think", action="store_true", help="start with thinking off")
+    add("list", cmd_list, "List the .rad files under ~/Models. * marks the active one.")
+    q = add("show", cmd_show, "Show a model's sizes, drafter and vision support.")
+    q.add_argument("model", nargs="?", metavar="MODEL", help="a file, or part of its name (default: the active one)")
+    q = add("use", cmd_use, "Switch model and work out the memory split. Without MODEL: measure again, "
+            "for example after moving the monitor cable.")
+    q.add_argument("model", nargs="?", metavar="MODEL", help="a file, or part of its name")
+    q.add_argument("--docker-image", metavar="NAME", help="the Docker image to run, such as radiance:latest")
+    q = add("config", cmd_config, "Print the config, or change it.")
+    c = q.add_subparsers(dest="action", metavar="ACTION")
+    k = c.add_parser("set", help="change settings: KEY=VALUE ...", description="Change settings. A value radiance refuses changes nothing.")
+    k.add_argument("items", nargs="+", metavar="KEY=VALUE")
+    k = c.add_parser("unset", help="go back to the default for a KEY", description="Go back to the default for a setting.")
+    k.add_argument("items", nargs="+", metavar="KEY")
+    c.add_parser("reset", help="drop every changed setting", description="Drop every changed setting, including what tune found.")
+    c.add_parser("keys", help="list every setting radiance knows", description="Every setting radiance knows. Leave out the leading -- in config set.")
+    add("edit", cmd_edit, "Open the config in your text editor ($VISUAL, $EDITOR or nano). It is checked when you close it; "
+        "a value radiance refuses changes nothing.")
+    add("bench", cmd_bench, "Measure decode and prefill speed of the running server.")
+    add("tune", cmd_tune, "Test speed settings on this card and keep the winners. Restarts the server many times.")
+    add("learn", cmd_learn, "Keep the experts your own prompts use in VRAM, then restart.")
+    q = add("clear", cmd_clear, "Go through everything that built up and ask before deleting each: settings and counts of models "
+            "that are gone, temporary folders, stopped containers, old radiance images, and what was recorded about "
+            "the active model. Your settings and model files stay.")
+    q.add_argument("-y", "--yes", action="store_true", help="delete all of it without asking")
+    q = add("connect", cmd_connect, "Print the settings another app needs to use the local server, for you to paste. Writes nothing.")
+    q.add_argument("app", nargs="?", choices=list(APPS), metavar="APP", help=", ".join(APPS) + " (default: list them)")
+    add("doctor", cmd_doctor, "Look for BIOS, driver and memory problems.")
+    q = add("completion", lambda a: print(COMPLETION.replace("@CMDS@", " ".join(COMMANDS)).replace("@APPS@", " ".join(APPS)), end=""),
+            "Print the Tab completion script.")
+    q.add_argument("shell", nargs="?", choices=["bash"], default="bash")
+    add("_models", lambda a: print("\n".join(os.path.basename(m) for m in models())), "")
+    return p
+
+
+COMMANDS = ("start stop restart status logs serve run chat list show use config edit bench tune learn clear connect doctor completion").split()
+
+
+def main():
+    argv = sys.argv[1:]
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return
+    if argv[0] in ("-V", "--version"):
+        print("radiance-cli %s, Docker image %s" % (VERSION, json.loads(read(SETTINGS, "{}")).get("image", "not chosen yet")))
+        return
+    if argv[0].split("=")[0] == "--config":
+        return passthrough(argv)
+    if argv[0] not in COMMANDS + ["_models"]:
+        near = difflib.get_close_matches(argv[0], COMMANDS, 1)
+        die("unknown command '%s'%s\nSee: radiance --help" % (argv[0], ". Did you mean '%s'?" % near[0] if near else ""), 2)
+    if argv == ["run"]:
+        die('run needs a question: radiance run "question"\nTo talk back and forth: radiance chat', 2)
+    a = parser().parse_args(argv)
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+        sys.stdout.flush()
+    except BrokenPipeError:          # `radiance list | head` ends quietly
+        os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+        sys.exit(141)
+    except KeyboardInterrupt:
+        print("\ninterrupted", file=sys.stderr)
+        sys.exit(130)

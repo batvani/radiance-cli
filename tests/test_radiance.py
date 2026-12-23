@@ -1,0 +1,609 @@
+"""python3 -m unittest discover tests     No GPU, Docker or model needed.
+
+RADIANCE_BIN=/path/to/radiance makes the config checks use a real radiance binary (a CPU-only build is enough).
+"""
+import json, os, pty, select, shutil, signal, socket, subprocess, sys, tempfile, time, unittest, zipfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import run_cli
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"\0" * 32
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="radiance-test-")
+        self.home = self.dir + "/home"
+        self.models = self.home + "/Models"
+        os.makedirs(self.models)
+        self.model("qwen4-35b-test.rad")
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("XDG_", "FAKE_"))}
+        self.env.update(HOME=self.home, FAKE_DIR=self.dir, FAKE_PORT=str(port), PYTHON=sys.executable, WAYLAND_DISPLAY="test", TERM="xterm",
+                        PATH=HERE + "/fakebin:" + os.environ["PATH"])
+
+    def tearDown(self):
+        subprocess.run(["docker", "stop", "x"], env=dict(self.env, FAKE_MODE=""), capture_output=True)
+        shutil.rmtree(self.dir)
+
+    def model(self, name):
+        with open(self.models + "/" + name, "wb") as f:
+            f.write(b"\0" * 1024)
+
+    def cli(self, *args, code=0, **env):
+        r = subprocess.run(["radiance", *args], env=dict(self.env, **env), text=True, capture_output=True, timeout=120)
+        self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+        return r.stdout + r.stderr
+
+    def path(self, p):
+        return self.home + "/" + p
+
+    def config(self):
+        with open(self.path(".config/radiance/config.yaml")) as f:
+            return f.read()
+
+    def requests(self, path="/v1/chat/completions"):
+        try:
+            with open(self.dir + "/requests.log") as f:
+                return [json.loads(l.split(" ", 1)[1] or "{}") if l.split(" ", 1)[1].strip() else {}
+                        for l in f if l.startswith(path)]
+        except FileNotFoundError:
+            return []
+
+
+class Server(Case):
+    def test_life_cycle(self):
+        self.assertIn("API", self.cli("start"))
+        self.assertIn("already running", self.cli("start"))
+        self.assertIn("running", self.cli("status"))
+        self.assertIn("stopped", self.cli("stop"))
+        self.assertIn("stopped", self.cli("status", code=3))
+        self.assertIn("not running", self.cli("stop"))
+
+    def test_config_is_local_and_has_the_context(self):
+        self.cli("start")
+        self.assertIn("host: 127.0.0.1", self.config())
+        self.assertIn("max-model-len: 131072", self.config())
+        self.assertIn('vision-tower-placement: "vram"', self.config())
+
+    def test_first_setup_finds_a_free_port(self):
+        port = int(self.env["FAKE_PORT"])
+        with socket.socket() as other:
+            other.bind(("127.0.0.1", port))
+            other.listen()
+            self.assertIn("another program uses port %d" % port, self.cli("config"))
+        self.assertNotIn("port: %d\n" % port, self.config())
+
+    def test_retries_with_a_larger_pool(self):
+        self.cli("config")
+        pool = int(self.config().split("host-pool-mib: ")[1].split()[0])
+        self.assertIn("retrying", self.cli("start", FAKE_POOL=str(pool + 1500)))
+        self.assertIn("host-pool-mib: %d" % (pool + 2048), self.config())
+
+    def test_old_image_drops_newer_keys(self):
+        self.assertIn("left out", self.cli("start", FAKE_MODE="old"))
+        self.assertNotIn("vision-cache-mib", self.config())
+
+    def test_upstream_image(self):
+        self.assertIn("upstream", self.cli("start", FAKE_MODE="upstream"))
+        self.assertIn("kernels: libr2d,spechub,libavx,libgeneric\n", self.config())
+
+    def test_another_kind_of_card_uses_radiances_own_choice(self):
+        self.cli("start", FAKE_MODE="newcard")
+        self.assertNotIn("kernels:", self.config())
+
+    def test_image_without_kernels(self):
+        self.assertIn("no kernels for this card", self.cli("start", code=1, FAKE_MODE="nocard"))
+
+    def test_docker_off(self):
+        self.assertIn("Docker is not running", self.cli("start", code=1, FAKE_MODE="down"))
+
+    def test_passthrough(self):
+        y = self.path("my.yaml")
+        open(y, "w").close()
+        self.assertIn('["--config", "%s", "--check"]' % y, self.cli("--config", y, "--check"))
+        self.assertIn("no such file", self.cli("--config", "/nope.yaml", code=1))
+
+
+class Models(Case):
+    def test_use_part_of_a_name(self):
+        self.cli("start")
+        self.model("swift-qwen4.rad")
+        self.cli("use", "swift")
+        self.assertIn("/models/swift-qwen4.rad", self.config())
+        self.assertIn("* swift-qwen4.rad", self.cli("list"))
+
+    def test_other_model_is_refused_and_server_kept(self):
+        self.cli("start")
+        self.model("other.rad")
+        self.assertIn("not Qwen4", self.cli("use", "other", code=1))
+        self.cli("status")
+        self.assertIn("qwen4-35b-test.rad", self.config())
+
+    def folder(self, name):
+        """The state folder of a model."""
+        return next(self.path(".local/state/radiance/") + d for d in os.listdir(self.path(".local/state/radiance")) if d.startswith(name))
+
+    def test_each_model_keeps_its_own_settings(self):
+        self.cli("config", "set", "temp=0.7")
+        self.model("swift-qwen4.rad")
+        with open(self.folder("qwen4-35b-test") + "/expert-stats.json", "w") as f:
+            f.write("{}")
+        self.cli("learn")
+        self.assertIn("expert-profile", self.config())
+        self.assertNotIn("before", self.cli("use", "swift"))
+        self.assertIn("temp: 1.0", self.config())
+        self.assertNotIn("expert-profile", self.config())
+        self.assertIn("/state/swift-qwen4-", self.config())
+        self.cli("config", "set", "temp=0.3")
+        self.assertIn("settings you changed for this model before", self.cli("use", "35b-test"))
+        self.assertIn("temp: 0.7", self.config())
+        self.assertIn("expert-profile", self.config())
+        self.assertIn("others", self.cli("use", "other", code=1) and self.settings())      # a refused switch loses nothing
+        self.cli("use", "swift")
+        self.assertIn("temp: 0.3", self.config())
+
+    def settings(self):
+        with open(self.path(".config/radiance/settings.json")) as f:
+            return json.load(f)
+
+    def test_same_file_name_in_two_folders(self):
+        for d in "ab":
+            os.makedirs(self.models + "/" + d)
+            self.model(d + "/twin-qwen4.rad")
+        self.cli("use", self.models + "/a/twin-qwen4.rad")
+        self.cli("config", "set", "temp=0.7")
+        self.cli("use", self.models + "/b/twin-qwen4.rad")
+        self.assertIn("temp: 1.0", self.config())
+
+    def test_a_moved_model_keeps_its_settings(self):
+        self.cli("config", "set", "temp=0.7")
+        old = self.folder("qwen4-35b-test")
+        with open(old + "/expert-stats.json", "w") as f:
+            f.write("{}")
+        os.makedirs(self.models + "/new")
+        os.rename(self.models + "/qwen4-35b-test.rad", self.models + "/new/qwen4-35b-test.rad")
+        self.cli("use", "35b-test")
+        self.assertIn("temp: 0.7", self.config())
+        self.assertFalse(os.path.exists(old))
+        self.assertTrue(os.path.exists(self.folder("qwen4-35b-test") + "/expert-stats.json"))
+        self.assertEqual(self.settings()["others"], {})
+
+    def test_settings_of_an_earlier_version(self):
+        self.cli("config", "set", "temp=0.7")
+        s = self.settings()
+        del s["others"]
+        with open(self.path(".config/radiance/settings.json"), "w") as f:
+            json.dump(s, f)
+        with open(self.path(".local/state/radiance/expert-stats.json"), "w") as f:
+            f.write("{}")
+        self.cli("start")
+        self.assertIn("temp: 0.7", self.config())
+        self.assertEqual(os.listdir(self.folder("qwen4-35b-test")), ["expert-stats.json"])
+        self.assertEqual(len(os.listdir(self.path(".local/state/radiance"))), 1)
+
+    def test_ambiguous_name(self):
+        self.model("qwen4-two.rad")
+        self.assertIn("which model?", self.cli("use", "qwen4", code=1))
+
+
+class Settings(Case):
+    def test_set_unset_reset(self):
+        self.cli("config", "set", "kv-cache-dtype=i6r", "temp=0.7")
+        self.assertIn('kv-cache-dtype: "i6r"', self.config())
+        self.cli("config", "unset", "temp")
+        self.assertIn("temp: 1.0", self.config())
+        self.cli("config", "reset")
+        self.assertIn('kv-cache-dtype: "i8"', self.config())
+
+    def test_bad_value_changes_nothing(self):
+        self.cli("config")
+        before = self.config()
+        self.assertIn("refused, nothing changed", self.cli("config", "set", "kv-cache-dtype=banana", code=1))
+        self.assertEqual(self.config(), before)
+
+    def by_hand(self, a, b):
+        with open(self.path(".config/radiance/config.yaml")) as f:
+            text = f.read()
+        self.assertIn(a, text)
+        with open(self.path(".config/radiance/config.yaml"), "w") as f:
+            f.write(text.replace(a, b))
+
+    def test_changes_made_in_the_file_itself_are_kept(self):
+        self.cli("start")
+        self.by_hand("gpu-headroom-mib: 512", "gpu-headroom-mib: 1024   # mine")
+        self.by_hand("temp: 1.0", "temp: 0.7")
+        self.assertIn("kept your changes in config.yaml: gpu-headroom-mib, temp", self.cli("restart"))
+        self.assertNotIn("kept", self.cli("restart"))
+        self.cli("config", "set", "top-k=10")
+        self.cli("use")
+        for l in ("gpu-headroom-mib: 1024\n", "temp: 0.7\n", "top-k: 10\n"):
+            self.assertIn(l, self.config())
+
+    def test_a_bad_change_in_the_file_stays_there_to_be_corrected(self):
+        self.cli("config")
+        good = self.config()
+        for a, b, why, mode in (('"i8"', '"banana"', "unknown value banana", ""), ("    temp:", "  temp:", "check the spaces", ""),
+                                ("127.0.0.1", "0.0.0.0", "only this computer", ""), ("temp: 1.0", "temp: 0.7", "Docker is not running", "down")):
+            self.by_hand(a, b)
+            edited = self.config()
+            self.assertIn(why, self.cli("status", code=1, FAKE_MODE=mode))
+            self.assertEqual(self.config(), edited)
+            os.remove(self.path(".config/radiance/config.yaml"))
+            self.cli("config")
+            self.assertEqual(self.config(), good)
+
+    def test_a_change_made_before_updating_from_1_4(self):
+        self.cli("config")
+        p = self.path(".config/radiance/settings.json")
+        with open(p) as f:
+            s = json.load(f)
+        stats = s["written"].split('expert-stats: "')[1].split('"')[0]
+        del s["written"], s["others"], s["top"]
+        with open(p, "w") as f:
+            json.dump(s, f)
+        self.by_hand(stats, "/state/expert-stats.json")
+        self.by_hand("gpu-headroom-mib: 512", "gpu-headroom-mib: 1024")
+        self.assertIn("in config.yaml: gpu-headroom-mib\n", self.cli("config"))
+        self.assertIn("gpu-headroom-mib: 1024\n", self.config())
+        self.assertIn(stats, self.config())
+
+    def test_set_reaches_every_section(self):
+        self.cli("config", "set", "gpu-headroom-mib=1024", "port=8123", "load-timeout=600s", "temp=0.7")
+        for l in ("gpu-headroom-mib: 1024\n", "port: 8123\n", 'load-timeout: "600s"\n', "temp: 0.7\n"):
+            self.assertIn(l, self.config())
+        self.cli("config", "unset", "gpu-headroom-mib")
+        self.assertIn("gpu-headroom-mib: 512\n", self.config())
+        self.assertIn("not changed", self.cli("config", "unset", "gpu-headroom-mib", code=1))
+        self.assertIn("only this computer", self.cli("config", "set", "host=0.0.0.0", code=1))
+
+    def test_docker_off_changes_nothing(self):
+        self.cli("config")
+        before = self.config()
+        self.cli("config", "set", "temp=0.7", code=1, FAKE_MODE="down")
+        self.assertEqual(self.config(), before)
+
+
+class Edit(Case):
+    def edit(self, *seds, keys=b"\x04", code=0):
+        """Run `radiance edit` with an editor that applies the next sed script each time it opens."""
+        with open(self.dir + "/editor", "w") as f:
+            f.write('#!/bin/sh\necho >> "$FAKE_DIR/opened"\ncase $(wc -l < "$FAKE_DIR/opened") in\n' +
+                    "".join("%d) sed -i '%s' \"$1\";;\n" % x for x in enumerate(seds, 1)) + "esac\n")
+        if os.path.exists(self.dir + "/opened"):
+            os.remove(self.dir + "/opened")
+        ours, theirs = pty.openpty()
+        os.write(ours, keys)
+        try:
+            r = subprocess.run(["radiance", "edit"], env=dict(self.env, VISUAL="", EDITOR="sh %s/editor" % self.dir),
+                               stdin=theirs, text=True, capture_output=True, timeout=120)
+        finally:
+            os.close(ours)
+            os.close(theirs)
+        self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+        return r.stdout + r.stderr
+
+    def test_changes_are_kept_by_later_saves(self):
+        self.assertIn("saved", self.edit("s/temp: 1.0/temp: 0.7  # mine/;s/host-headroom-mib: 4096/host-headroom-mib: 2048/;s/port: .*/port: 8123/"))
+        self.cli("config", "set", "top-k=10")
+        for l in ("temp: 0.7\n", "host-headroom-mib: 2048\n", "port: 8123\n", "top-k: 10\n"):
+            self.assertIn(l, self.config())
+        self.cli("use")
+        self.assertIn("host-headroom-mib: 2048\n", self.config())
+        self.edit("/temp:/d;/host-headroom-mib/d")
+        self.assertIn("temp: 1.0\n", self.config())
+        self.assertIn("host-headroom-mib: 4096\n", self.config())
+
+    def test_no_change(self):
+        self.cli("config")
+        before = self.config()
+        self.assertIn("nothing changed", self.edit("s/zzz//"))
+        self.assertEqual(self.config(), before)
+
+    def test_refused_edit_changes_nothing(self):
+        self.cli("config")
+        before = self.config()
+        for sed, why in (("s/\"i8\"/banana/", "unknown value banana"), ("s/127.0.0.1/0.0.0.0/", "only this computer"),
+                         ("s/port: .*/port: x/", "port must be"), ("s/    model: .*/    model: x/", "radiance use"),
+                         ("s/    temp:/  temp:/", "check the spaces"), ("s/temp: 1.0/temp/", "KEY: VALUE"),
+                         ("s/temp: 1.0/temp: [1]/", "plain values")):
+            self.assertIn(why, self.edit(sed, code=1))
+            self.assertEqual(self.config(), before)
+
+    def test_refused_edit_can_be_corrected(self):
+        out = self.edit("s/\"i8\"/banana/", "s/banana/i6r/", keys=b"\n")
+        self.assertIn("refused", out)
+        self.assertIn('kv-cache-dtype: "i6r"', self.config())
+
+    def test_needs_a_terminal(self):
+        r = subprocess.run(["radiance", "edit"], env=self.env, stdin=subprocess.DEVNULL, text=True, capture_output=True)
+        self.assertEqual(r.returncode, 2)
+
+
+class Speed(Case):
+    def test_tune_keeps_only_the_winner(self):
+        self.cli("start")
+        self.assertIn("num-speculative-tokens=7", self.cli("tune"))
+        self.assertNotIn("draft-suffix", self.config())
+
+    def test_learn_and_clear(self):
+        self.cli("start")
+        state = self.path(".local/state/radiance/")
+        state += os.listdir(state)[0]
+        self.assertIn("no expert statistics", self.cli("learn", code=1))
+        with open(state + "/expert-stats.json", "w") as f:
+            f.write("{}")
+        self.cli("learn")
+        self.assertIn("expert-profile", self.config())
+        self.assertIn("nothing was deleted", self.cli("clear"))
+        self.assertEqual(len(os.listdir(state)), 2)
+        self.cli("clear", "--yes")
+        self.assertEqual(os.listdir(state), [])
+        self.cli("status")
+        self.assertNotIn("expert-profile", self.config())
+
+
+class Terminal(Case):
+    def tty(self, *args, keys, code=0, **env):
+        """Run a command that asks something, with `keys` typed ahead."""
+        ours, theirs = pty.openpty()
+        os.write(ours, keys)
+        try:
+            r = subprocess.run(["radiance", *args], env=dict(self.env, **env), stdin=theirs, text=True, capture_output=True, timeout=60)
+        finally:
+            os.close(ours)
+            os.close(theirs)
+        self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+        return r.stdout + r.stderr
+
+
+class Clear(Terminal):
+    def litter(self):
+        """One of everything that can build up. Returns what must go and what must stay."""
+        self.cli("config")
+        self.model("gone-qwen4.rad")
+        self.cli("use", "gone")
+        self.cli("use", "35b-test")
+        os.remove(self.models + "/gone-qwen4.rad")
+        state, tmp = self.path(".local/state/radiance/"), self.dir + "/tmp/"
+        gone = [state + next(d for d in os.listdir(state) if d.startswith("gone"))]
+        stay = [state + next(d for d in os.listdir(state) if d.startswith("qwen4"))]
+        for name in ("radiance-aaaaaaaa", "radiance-bbbbbbbb", "radiance-cccccccc", "radiance-something"):
+            os.makedirs(tmp + name)
+            open(tmp + name + ("/notes.txt" if "bbb" in name else "/config.yaml"), "w").close()
+            if "ccc" not in name:
+                os.utime(tmp + name, (1, 1))
+            (gone if "aaa" in name else stay).append(tmp + name)
+        for f in (state + "expert-profile.json.old", self.path(".config/radiance/settings.json.tmp")):
+            open(f, "w").close()
+            gone.append(f)
+        self.env.update(TMPDIR=self.dir + "/tmp", FAKE_MODE="litter")
+        return gone, stay
+
+    def removed(self):
+        with open(self.dir + "/calls.log") as f:
+            return [c[1] for c in map(json.loads, f) if c[0] in ("rm", "rmi") and c[1] != "-f"]
+
+    def test_yes_deletes_only_leftovers(self):
+        gone, stay = self.litter()
+        self.assertIn("leftover(s) of this tool", subprocess.run(["radiance", "doctor"], env=self.env, text=True, capture_output=True).stdout)
+        out = self.cli("clear", "--yes", code=1)                 # one image is in use
+        self.assertIn("could not delete it: image is being used", out)
+        self.assertEqual(out.count("could not"), 1)
+        self.assertEqual([p for p in gone if os.path.exists(p)], [])
+        self.assertEqual([p for p in stay if not os.path.exists(p)], [])
+        self.assertEqual(self.removed(), ["c0", "i2", "radiance:old"])
+        self.assertNotIn("gone", self.config() + self.cli("clear"))
+        self.assertEqual(self.requests(), [])
+
+    def test_asks_about_each(self):
+        gone, stay = self.litter()
+        self.tty("clear", keys=b"n\ny\n" + b"n\n" * 20)
+        self.assertEqual([os.path.exists(p) for p in gone], [True, True, False, True])
+        self.assertEqual(self.removed(), [])
+
+    def test_nothing_to_clear(self):
+        self.cli("config")
+        self.env["TMPDIR"] = self.dir
+        self.assertNotIn("settings", self.cli("clear"))
+
+
+class Connect(Case):
+    def test_prints_every_app_and_writes_nothing(self):
+        self.cli("config", "set", "max-model-len=65536")
+        files = lambda: sorted((p, os.path.getmtime(p)) for d, _, fs in os.walk(self.home) for p in (d + "/" + f for f in fs))
+        before, url = files(), "http://127.0.0.1:" + self.env["FAKE_PORT"]
+        apps = [l.split()[0] for l in self.cli("connect").split("\n\n")[0].splitlines()]
+        self.assertEqual(len(apps), 8)
+        for app in apps:
+            out = self.cli("connect", app)
+            for part in (url, "qwen4", "65536"):
+                self.assertIn(part, out, app)
+            self.assertEqual(url + "/v1" in out, app != "claude-code")
+            for block in out.split("Paste into ")[1:]:
+                where, text = block.split(":\n\n", 1)
+                if where.endswith(".json"):
+                    json.JSONDecoder().raw_decode(text)
+                elif where.endswith(".toml"):
+                    import tomllib                                 # Python 3.11
+                    d = tomllib.loads(text.split("\nIf the file")[0])
+                    self.assertEqual(d["model_providers"][d["model_provider"]]["wire_api"], "responses")
+        self.assertEqual(files(), before)
+
+
+class Asking(Case):
+    def files(self):
+        return {p: os.path.getsize(p) for d, _, fs in os.walk(self.home) for p in (d + "/" + f for f in fs)}
+
+    def test_run_sends_one_message_and_keeps_nothing(self):
+        self.cli("start")
+        before = self.files()
+        self.assertIn("Paris.", self.cli("run", "Capital", "of", "France?"))
+        self.assertEqual(self.requests()[0]["messages"], [{"role": "user", "content": "Capital of France?"}])
+        self.assertEqual(len(self.requests("/reset_prefix_cache")), 1)
+        self.assertEqual(self.files(), before)
+
+    def test_run_with_picture_and_without_thinking(self):
+        self.cli("start")
+        with open(self.path("a.png"), "wb") as f:
+            f.write(PNG)
+        self.cli("run", "What?", "--image", self.path("a.png"), "--no-think")
+        r = self.requests()[0]
+        self.assertEqual(r["messages"][0]["content"][0]["type"], "image_url")
+        self.assertFalse(r["chat_template_kwargs"]["enable_thinking"])
+
+    def test_control_codes_are_not_printed(self):
+        self.cli("start")
+        self.assertIn("a[2J1mb]52;c;eA==\n\tcaf\u00e9\n", self.cli("run", "CODES"))
+        out = self.chat([(b"CODES\n", b"\n>>> "), (b"two\n", b"\n>>> "), (b"\x04", b"")])
+        self.assertIn(b"\r\n\r\na[2J1mb]52;c;eA==\r\n\tcaf\xc3\xa9\r\n", out)
+        said = self.requests()[-1]["messages"][1]                # the server gets its own words back, unchanged
+        self.assertIn("\x1b[2J", said["content"])
+        self.assertIn("\x1b", said["reasoning_content"])
+
+    def test_server_refusal_is_shown(self):
+        self.cli("start")
+        self.assertIn("image too large", self.cli("run", "REFUSE", code=1))
+
+    def chat(self, keys, kill=None, first=b">>> "):
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.execvpe("radiance", ["radiance", "chat"], self.env)
+        out = b""
+
+        def wait_for(what, start, limit=20):
+            nonlocal out
+            end = time.time() + limit
+            while what not in out[start:]:
+                if time.time() > end:
+                    self.fail("no %r in %r" % (what, out[start:]))
+                if select.select([fd], [], [], .1)[0]:
+                    try:
+                        out += os.read(fd, 9999)
+                    except OSError:
+                        break
+        wait_for(first, 0)
+        wait_for(b">>> ", 0)
+        for k, answer in keys:
+            at = len(out)
+            os.write(fd, k)
+            wait_for(answer, at)
+        if kill:
+            os.kill(pid, kill)
+        wait_for(b"chat deleted", 0)
+        os.waitpid(pid, 0)
+        os.close(fd)
+        return out
+
+    def test_chat_remembers_then_deletes(self):
+        self.cli("start")
+        before = self.files()
+        self.chat([(b"one\n", b"\n>>> "), (b"two\n", b"\n>>> "), (b"/clear\n", b"\n>>> "), (b"three\n", b"\n>>> "), (b"\x04", b"")])
+        self.assertEqual([len(r["messages"]) for r in self.requests()], [1, 3, 1])
+        self.assertEqual(len(self.requests("/reset_prefix_cache")), 2)
+        self.assertEqual(self.files(), before)
+
+    def test_chat_paste_picture(self):
+        self.cli("start")
+        import readline
+        if "libedit" in (readline.__doc__ or ""):
+            self.chat([(b"\x04", b"")], first=b"cannot paste")
+            self.skipTest("this Python has no GNU readline; the message about it was checked instead")
+        with open(self.dir + "/clip.png", "wb") as f:
+            f.write(PNG)
+        self.chat([(b"what is \x16", b"[picture 1]"), (b"\n", b"\n>>> "), (b"\x04", b"")])
+        kinds = [p["type"] for p in self.requests()[0]["messages"][0]["content"]]
+        self.assertEqual(kinds, ["text", "image_url", "text"])
+
+    def test_closing_the_window_deletes_the_chat(self):
+        self.cli("start")
+        self.chat([(b"one\n", b"\n>>> ")], kill=signal.SIGHUP)
+        self.assertEqual(len(self.requests("/reset_prefix_cache")), 1)
+
+
+class Files(Case):
+    def attach(self, name, data):
+        with open(self.path(name), "wb") as f:
+            f.write(data)
+        return run_cli.load().attach(self.path(name))
+
+    def test_text_and_picture(self):
+        self.assertIn("x = 1", self.attach("a.py", b"x = 1")[0][0]["text"])
+        self.assertIn("caf\u00e9", self.attach("a.txt", b"caf\xe9")[0][0]["text"])
+        self.assertEqual(self.attach("a.bin", PNG)[1], "picture")
+
+    def test_docx(self):
+        with zipfile.ZipFile(self.path("a.docx"), "w") as z:
+            z.writestr("word/document.xml", "<w:p><w:t>Tom &amp; Jo</w:t></w:p><w:p><w:t>two</w:t></w:p>")
+        with open(self.path("a.docx"), "rb") as f:
+            self.assertIn("Tom & Jo\ntwo", self.attach("b.docx", f.read())[0][0]["text"])
+
+    def test_unreadable(self):
+        for name, data in (("a.dat", b"a\0b"), ("empty.txt", b""), ("fake.docx", b"no")):
+            with self.assertRaises(RuntimeError):
+                self.attach(name, data)
+
+
+class Install(Case):
+    ROOT = os.path.dirname(HERE)
+
+    def sh(self, *cmd, code=0, **kw):
+        r = subprocess.run(cmd, env=self.env, text=True, capture_output=True, timeout=60, **kw)
+        self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+        self.assertEqual([f for f in os.listdir(self.path(".local/bin")) if f != "radiance"], [])      # nothing half done
+        return r.stdout + r.stderr
+
+    def check(self):
+        with open(self.path(".local/bin/radiance")) as a, open(self.ROOT + "/radiance") as b:
+            self.assertEqual(a.read(), b.read())
+        self.assertTrue(os.access(self.path(".local/bin/radiance"), os.X_OK))
+        with open(self.path(".local/share/bash-completion/completions/radiance")) as f:
+            self.assertIn("complete -F _radiance radiance", f.read())
+
+    def piped(self, **kw):
+        """Like curl ... | sh, in a folder that has some other file called radiance."""
+        with open(self.home + "/radiance", "w") as f:
+            f.write("not this one")
+        with open(self.ROOT + "/install.sh") as f:
+            return self.sh("sh", stdin=f, cwd=self.home, **kw)
+
+    def test_from_the_project_folder_and_again(self):
+        self.sh(self.ROOT + "/install.sh")
+        self.assertIn("installed", self.sh(self.ROOT + "/install.sh"))
+        self.check()
+
+    def test_piped_from_curl(self):
+        self.env["RADIANCE_CLI_URL"] = "file://" + self.ROOT + "/radiance"
+        self.piped()
+        self.check()
+
+    def test_failures_change_nothing(self):
+        self.sh(self.ROOT + "/install.sh")
+        for url in ("file:///nope", "file://" + self.ROOT + "/README.md"):
+            self.env["RADIANCE_CLI_URL"] = url
+            self.piped(code=1)
+            self.check()
+        with open(self.path(".local/bin/radiance"), "w") as f:
+            f.write("the original program")
+        self.assertIn("another program", self.sh(self.ROOT + "/install.sh", code=1))
+        with open(self.path(".local/bin/radiance")) as f:
+            self.assertEqual(f.read(), "the original program")
+
+
+class CommandLine(Case):
+    def test_help_and_typos(self):
+        self.assertIn("Usage: radiance", self.cli("--help"))
+        self.assertIn("Did you mean 'start'", self.cli("strat", code=2))
+        self.assertIn("radiance chat", self.cli("run", code=2))
+
+    def test_completion(self):
+        r = subprocess.run(["bash", "-c", 'source <(radiance completion); COMP_WORDS=(radiance st); COMP_CWORD=1; '
+                            '_radiance; echo "${COMPREPLY[@]}"'], env=self.env, text=True, capture_output=True)
+        self.assertEqual(r.stdout.split(), ["start", "stop", "status"])
+
+
+if __name__ == "__main__":
+    unittest.main()
