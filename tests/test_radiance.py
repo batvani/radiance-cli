@@ -41,8 +41,13 @@ class Case(unittest.TestCase):
     def path(self, p):
         return self.home + "/" + p
 
+    def config_file(self):
+        """The config file of the active model."""
+        with open(self.path(".config/radiance/settings.json")) as f:
+            return self.path(".config/radiance/") + run_cli.load().state_name(json.load(f)["active"]) + ".yaml"
+
     def config(self):
-        with open(self.path(".config/radiance/config.yaml")) as f:
+        with open(self.config_file()) as f:
             return f.read()
 
     def pool(self):
@@ -136,7 +141,7 @@ class Models(Case):
         before = self.config(), self.settings()
         self.assertIn("Docker is not running", self.cli("use", "swift", code=1, FAKE_MODE="nocheck"))
         self.assertEqual((self.config(), self.settings()), before)
-        self.assertEqual(sorted(os.listdir(self.path(".config/radiance"))), ["config.yaml", "settings.json"])
+        self.assertEqual(sorted(os.listdir(self.path(".config/radiance"))), [os.path.basename(self.config_file()), "settings.json"])
 
     def folder(self, name):
         """The state folder of a model."""
@@ -149,18 +154,62 @@ class Models(Case):
             f.write("{}")
         self.cli("learn")
         self.assertIn("expert-profile", self.config())
-        self.assertNotIn("before", self.cli("use", "swift"))
+        self.assertIn("nothing yet for this model", self.cli("use", "swift"))
         self.assertIn("temp: 1.0", self.config())
         self.assertNotIn("expert-profile", self.config())
         self.assertIn("/state/swift-qwen4-", self.config())
         self.cli("config", "set", "temp=0.3")
-        self.assertIn("settings you changed for this model before", self.cli("use", "35b-test"))
+        self.assertIn("changed temp=0.7", self.cli("use", "35b-test"))
         self.assertIn("temp: 0.7", self.config())
         self.assertIn("expert-profile", self.config())
         self.cli("use", "other", code=1)                         # a refused switch loses nothing
         self.assertEqual(len(self.settings()["models"]), 2)
         self.cli("use", "swift")
         self.assertIn("temp: 0.3", self.config())
+
+    def test_every_quant_has_a_config_file_of_its_own(self):
+        self.cli("config", "set", "temp=0.7")
+        first = self.config_file()
+        with open(first) as f:
+            text = f.read()
+        self.model("qwen4-35b-test-iq3.rad")
+        self.cli("use", "iq3")
+        self.assertNotEqual(self.config_file(), first)
+        self.cli("config", "set", "temp=0.3", "gpu-headroom-mib=2048")
+        with open(first) as f:
+            self.assertEqual(f.read(), text)                     # switching and changing left it alone
+        with open(first, "w") as f:                              # and it can be changed while another one is active
+            f.write(text.replace("top-k: 20", "top-k: 10"))
+        self.assertIn("kept your changes", self.cli("use", "qwen4-35b-test"))
+        self.assertIn("temp: 0.7\n", self.config())
+        self.assertIn("top-k: 10\n", self.config())
+        self.assertIn("gpu-headroom-mib: 1024\n", self.config())
+        self.cli("start")
+        self.cli("use", "iq3")
+        self.assertIn("temp: 0.3\n", self.config())
+        self.assertIn("gpu-headroom-mib: 2048\n", self.config())
+
+    def test_settings_survive_losing_settings_json(self):
+        self.cli("config", "set", "temp=0.7", "gpu-headroom-mib=2048")
+        before = self.config()
+        os.remove(self.path(".config/radiance/settings.json"))
+        self.assertIn("kept your changes", self.cli("config"))
+        self.assertEqual(self.config(), before)
+        self.assertEqual(self.settings()["models"][self.settings()["active"]], {"models": {"temp": 0.7}, "memory": {"gpu-headroom-mib": 2048}})
+
+    def test_updating_from_1_6(self):
+        self.cli("config", "set", "temp=0.7")
+        old = self.config().replace("gpu-headroom-mib: 1024", "gpu-headroom-mib: 512")
+        s = dict(self.settings(), written=old, headroom=512)
+        os.remove(self.config_file())
+        with open(self.path(".config/radiance/config.yaml"), "w") as f:
+            f.write(old.replace("top-k: 20", "top-k: 10"))
+        with open(self.path(".config/radiance/settings.json"), "w") as f:
+            json.dump(s, f)
+        self.cli("config")
+        for l in ("temp: 0.7\n", "top-k: 10\n", "gpu-headroom-mib: 1024\n"):
+            self.assertIn(l, self.config())
+        self.assertEqual(sorted(os.listdir(self.path(".config/radiance"))), [os.path.basename(self.config_file()), "settings.json"])
 
     def test_same_file_name_in_two_folders(self):
         for d in "ab":
@@ -205,21 +254,21 @@ class Settings(Case):
         self.assertEqual(self.config(), before)
 
     def by_hand(self, a, b):
-        with open(self.path(".config/radiance/config.yaml")) as f:
+        with open(self.config_file()) as f:
             text = f.read()
         self.assertIn(a, text)
-        with open(self.path(".config/radiance/config.yaml"), "w") as f:
+        with open(self.config_file(), "w") as f:
             f.write(text.replace(a, b))
 
     def test_changes_made_in_the_file_itself_are_kept(self):
         self.cli("start")
-        self.by_hand("gpu-headroom-mib: 512", "gpu-headroom-mib: 1024   # mine")
+        self.by_hand("gpu-headroom-mib: 1024", "gpu-headroom-mib: 2048   # mine")
         self.by_hand("temp: 1.0", "temp: 0.7")
-        self.assertIn("kept your changes in config.yaml: gpu-headroom-mib, temp", self.cli("restart"))
+        self.assertIn(".yaml: gpu-headroom-mib, temp", self.cli("restart"))
         self.assertNotIn("kept", self.cli("restart"))
         self.cli("config", "set", "top-k=10")
         self.cli("use")
-        for l in ("gpu-headroom-mib: 1024\n", "temp: 0.7\n", "top-k: 10\n"):
+        for l in ("gpu-headroom-mib: 2048\n", "temp: 0.7\n", "top-k: 10\n"):
             self.assertIn(l, self.config())
 
     def test_a_bad_change_in_the_file_stays_there_to_be_corrected(self):
@@ -231,7 +280,7 @@ class Settings(Case):
             edited = self.config()
             self.assertIn(why, self.cli("status", code=1, FAKE_MODE=mode))
             self.assertEqual(self.config(), edited)
-            os.remove(self.path(".config/radiance/config.yaml"))
+            os.remove(self.config_file())
             self.cli("config")
             self.assertEqual(self.config(), good)
 
@@ -270,11 +319,11 @@ class Settings(Case):
         self.assertLess(self.pool(), first + 1024)
 
     def test_set_reaches_every_section(self):
-        self.cli("config", "set", "gpu-headroom-mib=1024", "port=8123", "load-timeout=600s", "temp=0.7")
-        for l in ("gpu-headroom-mib: 1024\n", "port: 8123\n", 'load-timeout: "600s"\n', "temp: 0.7\n"):
+        self.cli("config", "set", "gpu-headroom-mib=2048", "port=8123", "load-timeout=600s", "temp=0.7")
+        for l in ("gpu-headroom-mib: 2048\n", "port: 8123\n", 'load-timeout: "600s"\n', "temp: 0.7\n"):
             self.assertIn(l, self.config())
         self.cli("config", "unset", "gpu-headroom-mib")
-        self.assertIn("gpu-headroom-mib: 512\n", self.config())
+        self.assertIn("gpu-headroom-mib: 1024\n", self.config())
         self.assertIn("not changed", self.cli("config", "unset", "gpu-headroom-mib", code=1))
         self.assertIn("only this computer", self.cli("config", "set", "host=0.0.0.0", code=1))
 
@@ -330,6 +379,20 @@ class Edit(Case):
                          ("s/temp: 1.0/temp: [1]/", "plain values")):
             self.assertIn(why, self.edit(sed, code=1))
             self.assertEqual(self.config(), before)
+
+    def test_opens_the_file_of_the_model_in_use(self):
+        self.cli("config")
+        out = self.edit('s/temp: 1.0/temp: 0.7/;w \'"$FAKE_DIR"\'/seen')
+        self.assertIn("changed for qwen4-35b-test.rad: temp", out)
+        self.assertIn("# The settings of qwen4-35b-test.rad", self.config())
+        self.assertEqual([d for d in os.listdir(tempfile.gettempdir()) if d.startswith("radiance-") and not d.startswith("radiance-test-")
+                          and os.path.getmtime(tempfile.gettempdir() + "/" + d) > os.path.getmtime(self.dir + "/opened")], [])
+
+    def test_a_window_closed_after_saving_loses_nothing(self):
+        self.cli("config")
+        self.edit("s/temp: 1.0/temp: 0.7/;w /dev/null\n' \"$1\"; kill -9 $PPID; true '", code=-9)
+        self.assertIn("kept your changes", self.cli("config"))
+        self.assertIn("temp: 0.7", self.config())
 
     def test_refused_edit_can_be_corrected(self):
         out = self.edit("s/\"i8\"/banana/", "s/banana/i6r/", keys=b"\n")

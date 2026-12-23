@@ -44,12 +44,12 @@ Options: -h, --help (also after any command)   -V, --version
 import argparse, base64, copy, difflib, glob, hashlib, html, json, os, re, shlex, shutil, signal, socket, subprocess, sys, tempfile, time, types
 import urllib.error, urllib.parse, urllib.request, uuid, zipfile
 
-VERSION = "1.6.0"
+VERSION = "1.7.1"
 HOME = os.path.expanduser("~")
 CONF_HOME = os.environ.get("XDG_CONFIG_HOME", HOME + "/.config")
 STATE_HOME = os.environ.get("XDG_STATE_HOME", HOME + "/.local/state")
 CONF, STATE = CONF_HOME + "/radiance", STATE_HOME + "/radiance"
-SETTINGS, YAML = CONF + "/settings.json", CONF + "/config.yaml"
+SETTINGS = CONF + "/settings.json"
 CANDIDATE = CONF + "/candidate.yaml"   # settings being checked
 STATS, PROFILE, TUNED = "expert-stats.json", "expert-profile.json", "tune.json"       # in each model's state folder
 BOX = "radiance"                    # the container's name
@@ -105,7 +105,7 @@ def saved():
         s["models"][s["active"]]
         return s
     except (ValueError, KeyError, TypeError):
-        raise Problem("%s is damaged or from an older version. Delete it to set up again" % SETTINGS) from None
+        raise Problem("%s is damaged or from an older version. Delete it to set up again; the config file of each model stays" % SETTINGS) from None
 
 
 def load():
@@ -116,28 +116,53 @@ def load():
         s = setup(find_model(None))
         print()
         return s
-    return take_edits(s)
-
-
-def take_edits(s):
-    """Changes the user made in config.yaml itself become settings, else the next save would drop them."""
-    text = read(YAML)
-    if not text:                     # deleted: the way back to the saved settings
-        save(s)
-        return s
-    if text == s["written"].strip():
-        return s
-    try:
-        new = differences(parse_yaml(s["written"]), parse_yaml(text))
-        if not new:                  # only comments or spaces
-            return s
-        s = change(s, new)
-        apply(s)
-    except Refused as e:             # the user's text stays as it was
-        raise Problem("your change in %s cannot be used: %s\nCorrect it, or delete that file to go back to the saved settings"
-                      % (YAML, e)) from None
-    print("note: kept your changes in config.yaml: " + ", ".join(key for _, key in new), file=sys.stderr)
+    if isinstance(s["written"], str):            # 1.6.0 had one config.yaml for all models
+        s["written"] = {s["active"]: s["written"]}
+        if os.path.exists(CONF + "/config.yaml") and not os.path.exists(config_file(s["active"])):
+            os.replace(CONF + "/config.yaml", config_file(s["active"]))
+    s, kept = with_file_changes(s)
+    if kept:
+        try:
+            apply(s)
+        except Refused as e:         # the user's text stays as it was
+            raise unusable(s, e) from None
+        say_kept(s, kept)
+    elif render(s) != s["written"].get(s["active"]) or not os.path.exists(config_file(s["active"])):
+        save(s)                      # the file was deleted, or this version has other defaults
     return s
+
+
+def config_file(model):
+    """Every .rad file has a config of its own, so switching never rewrites another one's."""
+    return "%s/%s.yaml" % (CONF, state_name(model))
+
+
+def unusable(s, why):
+    return Problem("your change in %s cannot be used: %s\nCorrect it, or delete that file to go back to the saved settings"
+                   % (config_file(s["active"]), why))
+
+
+def say_kept(s, keys):
+    print("note: kept your changes in %s: %s" % (os.path.basename(config_file(s["active"])), ", ".join(keys)), file=sys.stderr)
+
+
+def with_file_changes(s):
+    """(`s` with what the user changed in the active model's config file, the names of those settings)."""
+    try:
+        return file_changes(s)
+    except Refused as e:
+        raise unusable(s, e) from None
+
+
+def file_changes(s):
+    text, known = read(config_file(s["active"])), s["written"].get(s["active"])
+    if not text or text == (known or "").strip():
+        return s, []
+    new = differences(parse_yaml(known or render(s)), parse_yaml(text))
+    if not known:                    # settings.json was lost: the file still has the choices; the rest is measured again
+        new = {(sec, k): v for (sec, k), v in new.items()
+               if v is not UNSET and k not in ("host-pool-mib", "kernels", "expert-stats", "expert-profile")}
+    return change(s, new), [k for _, k in new]
 
 
 def state_name(path):
@@ -155,8 +180,8 @@ def save(s):
     """Make `s` the live settings. Values from the user go through apply(), which checks them first."""
     os.makedirs(CONF, exist_ok=True)
     os.makedirs(os.path.dirname(state(s, STATS)), exist_ok=True)
-    s["written"] = render(s)         # to notice when the user edits the file
-    for path, text in ((YAML, s["written"]), (SETTINGS, json.dumps(s, indent=2))):
+    text = s["written"][s["active"]] = render(s)          # to notice when the user edits the file
+    for path, text in ((config_file(s["active"]), text), (SETTINGS, json.dumps(s, indent=2))):
         with open(path + ".tmp", "w") as f:
             f.write(text)
         os.replace(path + ".tmp", path)
@@ -279,7 +304,7 @@ def defaults(s):
     """{section: {key: value}} worked out from the machine and the model. None: left out."""
     out = {
         "server": {"host": "127.0.0.1", "port": s["port"], "kernels": s["kernels"]},
-        "memory": {"gpu-headroom-mib": s["headroom"], "host-headroom-mib": 4096, "queue-reserve": 0},
+        "memory": {"gpu-headroom-mib": 1024, "host-headroom-mib": 4096, "queue-reserve": 0},
         "scheduler": {"load-timeout": "900s"},
         "models": {
             "model": model_in_box(s["active"]),
@@ -371,7 +396,9 @@ COMMENTS = {"queue-reserve": "            # one model: no idle queues, about 41 
 def render(s):
     c = effective(s)
     model = c.pop("models")
-    out = ["# Made by `radiance`. You can change it here: the next radiance command checks your changes and keeps them."]
+    out = ["# The settings of %s, and of no other model" % os.path.basename(s["active"]),
+           "# Change them here or with `radiance edit`. radiance checks them; a refused value is not used.",
+           "# Delete a line to go back to its default. Your own comments are not kept."]
     for section, keys in c.items():
         out += [section + ":"] + ["  %s: %s%s" % (k, scalar(v), COMMENTS.get(k, "")) for k, v in keys.items()]
     out += ["models:", "  %s:" % MODEL_ID] + ["    %s: %s" % (k, scalar(v)) for k, v in model.items()]
@@ -503,7 +530,7 @@ def setup(model, image=None, old=None, info=None):
     """Measure the card and the model, write the config. `old`: the settings so far, whose changes and port stay."""
     old = old or {"models": {}, "port": free_port(PORT)}
     s = {"image": image or pick_image(), "active": model, "port": old["port"], "unsupported": [], "pool-extra-mib": 0,
-         "models": {model: {}, **old["models"]}}
+         "models": {model: {}, **old["models"]}, "written": old.get("written", {})}
     os.makedirs(CONF, exist_ok=True)
     os.makedirs(STATE, exist_ok=True)
     r = docker("image", "inspect", "-f", '{{.Created}} {{index .Config.Labels "org.opencontainers.image.revision"}}', s["image"])
@@ -519,7 +546,7 @@ def setup(model, image=None, old=None, info=None):
         raise Problem("no AMD card found in /sys/class/drm")
     s["vram"] = int(read(c + "/mem_info_vram_total"))
     s["held"] = max(int(read(c + "/mem_info_vram_used", "0")), 300 * MIB)
-    s["headroom"] = 512 if s["held"] > 600 * MIB else 160      # room for the desktop to grow
+    s, kept = with_file_changes(s)
     m = effective(s)["models"]
     pinned = (m["host-pool-mib"] + m["prefix-cache-mib"] + m.get("vision-cache-mib", 0)) * MIB + info["embed"] + GIB
     ram = meminfo("MemTotal")
@@ -534,6 +561,9 @@ def setup(model, image=None, old=None, info=None):
     print("model   %s" % os.path.basename(model))
     print("VRAM    %s, %s already used by the desktop" % (gib(s["vram"]), gib(s["held"])))
     print("RAM     about %s of %s will be reserved while it runs" % (gib(pinned), gib(ram)))
+    print("config  %s" % config_file(model).replace(HOME, "~"))
+    if kept:
+        say_kept(s, kept)
     return s
 
 
@@ -573,6 +603,10 @@ def cmd_use(a):
         moved = next((p for p in old["models"] if os.path.basename(p) == os.path.basename(model) and not os.path.exists(p)), None)
     if moved:
         old["models"][model] = old["models"].pop(moved)
+        if moved in old["written"]:
+            old["written"][model] = old["written"].pop(moved)
+        if os.path.exists(config_file(moved)):
+            os.replace(config_file(moved), config_file(model))
     was_up, failed = is_active(), False
     if was_up:
         print("stopping the server to measure free memory")
@@ -582,8 +616,9 @@ def cmd_use(a):
         if moved and os.path.isdir(STATE + "/" + state_name(moved)):
             os.rename(STATE + "/" + state_name(moved), STATE + "/" + state_name(model))
             save(s)
-        if switched and any(changes(s).values()):
-            print("using the settings you changed for this model before")
+        if switched:
+            mine = ["%s=%s" % (k, scalar(v)) for keys in changes(s).values() for k, v in keys.items()]
+            print("changed " + (", ".join(mine) if mine else "nothing yet for this model, so it uses the defaults"))
     except Problem as e:
         if not was_up:
             raise
@@ -611,6 +646,10 @@ def is_active():
 def stop():
     docker("stop", "-t", "90", BOX)
     docker("rm", "-f", BOX)
+
+
+def config_in_box(s):
+    return "/config/" + os.path.basename(config_file(s["active"]))
 
 
 def journal(n=30):
@@ -643,7 +682,7 @@ def start(s, quiet=False, timeout=900):
     if healthy(s):
         raise Problem(port_taken(s))
     r = docker("run", "-d", "--name", BOX, "--restart", "on-failure:3", "--stop-timeout", "90",
-               "--log-opt", "max-size=20m", *box_args(s["active"]), s["image"], "--config", "/config/config.yaml")
+               "--log-opt", "max-size=20m", *box_args(s["active"]), s["image"], "--config", config_in_box(s))
     if r.returncode:
         docker("rm", "-f", BOX)
         raise failed(r.stderr)
@@ -719,7 +758,7 @@ def cmd_serve(a):
     docker("rm", "-f", BOX)
     tty = ["-t"] if sys.stdout.isatty() else []
     os.execvp("docker", ["docker", "run", "--rm", *tty, "--name", BOX, "--stop-timeout", "90", *box_args(s["active"]),
-                         s["image"], "--config", "/config/config.yaml"])
+                         s["image"], "--config", config_in_box(s)])
 
 
 def cmd_status(a):
@@ -1413,7 +1452,10 @@ def leftovers(s):
 
     def forget_model(path):
         del s["models"][path]
+        s["written"].pop(path, None)
         save(s)
+        if os.path.exists(config_file(path)):
+            os.remove(config_file(path))
         shutil.rmtree(STATE + "/" + state_name(path), ignore_errors=True)
 
     for path in s["models"]:
@@ -1425,7 +1467,7 @@ def leftovers(s):
     for path in sorted(glob.glob(STATE + "/*")):
         if os.path.basename(path) not in known:
             file(path, "counts no model uses")
-    for path in (SETTINGS + ".tmp", YAML + ".tmp", CANDIDATE):
+    for path in [*sorted(glob.glob(glob.escape(CONF) + "/*.tmp")), CANDIDATE]:
         if os.path.exists(path):
             file(path, "half-written file")
     for path in sorted(glob.glob(tempfile.gettempdir() + "/radiance-*")):
@@ -1636,7 +1678,8 @@ def cmd_config(a):
         print(r.stdout or r.stderr)
         return
     if a.action is None:
-        print("# %s\n%s" % (YAML, read(YAML)))
+        path = config_file(s["active"])
+        print("# %s\n%s" % (path, read(path)))
         return
     new = {}
     if a.action == "set":
@@ -1663,11 +1706,6 @@ def cmd_config(a):
     except Refused as e:
         raise Problem("refused, nothing changed: %s" % e) from None
     say_saved()
-
-
-EDIT_NOTE = """# Save and close to apply. radiance checks it first; a refused value changes nothing.
-# Delete a line to go back to its default. Your own comments are not kept.
-"""
 
 
 def yaml_value(text):
@@ -1728,7 +1766,7 @@ def differences(before, after):
 
 
 def cmd_edit(a):
-    """Edit a copy of the config; its changes become settings, so later saves keep them."""
+    """Open the config file of the active model itself, so a closed window loses nothing that was saved."""
     if not sys.stdin.isatty():
         raise Problem("edit needs a terminal. For scripts: radiance config set KEY=VALUE", 2)
     s = load()
@@ -1736,31 +1774,32 @@ def cmd_edit(a):
         [e for e in ("nano", "vim", "vi") if shutil.which(e)][:1]
     if not editor:
         raise Problem("no text editor found. Name yours: EDITOR=nano radiance edit")
-    text = EDIT_NOTE + render(s).split("\n", 1)[1]
-    with tempfile.TemporaryDirectory(prefix="radiance-") as d:
-        path = d + "/config.yaml"
-        with open(path, "w") as f:
-            f.write(text)
-        while True:
-            try:
-                if subprocess.call(editor + [path]):
-                    raise Problem("the editor reported a problem, nothing changed")
-                with open(path, encoding="utf-8", errors="replace") as f:
-                    new = differences(parse_yaml(text), parse_yaml(f.read()))
-                if not new:
-                    print("nothing changed")
-                    return
-                apply(change(s, new))
-                break
-            except OSError as e:
-                raise Problem("cannot open the editor %s: %s" % (editor[0], e.strerror))
-            except Refused as e:
-                print("refused, nothing changed: %s" % e)
-            try:
-                input("Enter opens it again, Ctrl+C drops your edit ")
-            except (KeyboardInterrupt, EOFError):
-                print()
-                sys.exit(1)
+    path = config_file(s["active"])
+    while True:
+        try:
+            failed = subprocess.call(editor + [path])
+        except OSError as e:
+            raise Problem("cannot open the editor %s: %s" % (editor[0], e.strerror))
+        if failed:
+            save(s)
+            raise Problem("the editor reported a problem, nothing changed")
+        try:
+            new, keys = file_changes(s)
+            if not keys:
+                save(s)
+                print("nothing changed")
+                return
+            apply(new)
+            break
+        except Refused as e:
+            print("refused, not in use: %s" % e)
+        try:
+            input("Enter opens it again, Ctrl+C drops your edit ")
+        except (KeyboardInterrupt, EOFError):
+            save(s)
+            print()
+            sys.exit(1)
+    print("changed for %s: %s" % (os.path.basename(s["active"]), ", ".join(keys)))
     say_saved()
 
 

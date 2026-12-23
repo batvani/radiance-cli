@@ -30,11 +30,12 @@ script and the README table.
 ## How it works
 
 - `setup()` picks the newest local `radiance` image, reads the model with the image's `rad-info`, reads VRAM from
-  sysfs, writes `settings.json`, and renders `config.yaml` from it. Code never edits
-  the YAML directly. The user may: `take_edits()` compares it with `written` in the settings and keeps the changes.
+  sysfs, writes `settings.json`, and renders the model's config file from it: one YAML per `.rad` file, see `config_file()`. Code never edits
+  the YAML directly. The user may: `with_file_changes()` compares it with `written` in the settings and keeps the changes.
 - `settings.json` holds facts (card, image, port, `pool-extra-mib`), `active` (the model's path) and `models`:
   `{path: {section: {key: value}}}`, only what was changed. `use` keeps every model's changes and moves `active`.
   Counts, learned placement and tuning results are in one state folder per model, see `state()`.
+- Never lose a user's settings. When the format of `settings.json` changes, `load()` converts the old one, with a test.
 - `defaults()` works out every setting, `effective()` puts the changes on top, `render()` writes that as YAML.
 - `change()` is the only way to change a setting, for `config`, `edit`, `tune` and edits of the file itself. Rules about
   what may be set go there.
@@ -48,7 +49,7 @@ script and the README table.
 - `size_pool()` sizes the pinned RAM for experts that do not fit beside a full context. Its 2400 MiB overhead is an
   estimate. If radiance says the pool is too small, `bring_up()` adds 1 GiB to `pool-extra-mib` and retries, up to three
   times. A `host-pool-mib` the user chose is never changed.
-- `edit` opens a copy of the YAML and turns the differences into settings. `parse_yaml()` only reads the layout that
+- `edit` opens the active model's config file itself and turns the differences into settings. `parse_yaml()` only reads the layout that
   `render()` writes.
 - Paths inside the container: `/models` and `/config` (read-only), `/state` (writable).
 - `forget()` calls `/reset_prefix_cache` after `run` and `chat`. It drops the whole server cache, not just that chat.

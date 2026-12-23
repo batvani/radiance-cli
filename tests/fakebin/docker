@@ -94,13 +94,13 @@ if a[0] == "run" and "--rm" in a:
     sys.exit()
 
 if a[0] == "run":                                                      # start the server
-    y = open(host("/config/config.yaml")).read()
+    y = open(host(a[-1])).read()
     pool = int(re.search(r"host-pool-mib: (\d+)", y).group(1))
     if pool < int(os.environ.get("FAKE_POOL", 0)):
         b = {"st": "restarting", "rc": 1, "pid": 0, "log": "E the experts do not fit: raise --host-pool-mib"}
     else:
         here = os.path.dirname(os.path.abspath(__file__))
-        p = subprocess.Popen([sys.executable, here + "/../mock_server.py", host("/config/config.yaml")],
+        p = subprocess.Popen([sys.executable, here + "/../mock_server.py", host(a[-1])],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         b = {"st": "running", "rc": 0, "pid": p.pid, "log": "serving"}
     json.dump(b, open(BOX, "w"))

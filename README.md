@@ -46,9 +46,9 @@ If you also have the original `radiance` program installed, the one that comes f
 | `run "question"` | One question, nothing is remembered. `--image FILE`, `--no-think` |
 | `chat [FILE ...]` | Chat with pictures, PDFs, office and text files. Deleted when you leave |
 | `connect [APP]` | Show the settings to paste into another app, such as Claude Code or Codex |
-| `list`, `show [MODEL]`, `use [MODEL]` | Your models. Part of a name is enough. Each model keeps its own settings |
+| `list`, `show [MODEL]`, `use [MODEL]` | Your models. Part of a name is enough. Every file, so every quant, has its own config |
 | `config`, `config set KEY=VALUE`, `unset`, `reset`, `keys` | Settings. Values radiance refuses change nothing |
-| `edit` | Open the config in your text editor (`$EDITOR`, or nano). It is checked when you close it. You can also change `~/.config/radiance/config.yaml` yourself: the next command checks it and keeps your changes |
+| `edit` | Open the config in your text editor (`$EDITOR`, or nano). It is checked when you close it. You can also change the file in `~/.config/radiance/` yourself: the next command checks it and keeps your changes |
 | `bench` | Measure writing and reading speed |
 | `tune` | Try speed settings and keep one only if it is at least 3% faster twice |
 | `learn` | Keep the experts your own prompts use in VRAM |
