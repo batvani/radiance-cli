@@ -5,9 +5,9 @@ Usage: radiance <command> [options]
 
 Server
   start               start in the background (sets itself up the first time)
-  stop                stop and free the VRAM
+  stop                stop, and show how much VRAM and RAM that freed
   restart             stop, then start with the current config
-  status              is it running, which model, how much memory
+  status              is it running, what is it doing, how fast, how much memory
   logs [-f]           show the log; -f follows it
   serve               run in this terminal until Ctrl+C
 
@@ -17,12 +17,12 @@ Use
   connect [APP]       show the settings to paste into Claude Code, Codex, OpenCode and others
 
 Models
-  list                list .rad files; * marks the active one
+  list                list .rad files; * marks the active one, and which have changed settings
   show [MODEL]        sizes, drafter and vision of a model
   use [MODEL]         switch model (each keeps its settings), or measure the card again for the current one
 
 Settings
-  config              print the current config
+  config              print the current config, your changes first
   config set K=V ...  change settings; bad values are refused
   config unset K ...  go back to the default for a setting
   config reset        drop every changed setting, including what tune found
@@ -41,10 +41,10 @@ The original syntax works too, and runs inside Docker:
 
 Options: -h, --help (also after any command)   -V, --version
 """
-import argparse, base64, copy, difflib, glob, hashlib, html, json, os, re, shlex, shutil, signal, socket, subprocess, sys, tempfile, time, types
+import argparse, base64, copy, datetime, difflib, glob, hashlib, html, json, os, re, shlex, shutil, signal, socket, subprocess, sys, tempfile, time, types
 import urllib.error, urllib.parse, urllib.request, uuid, zipfile
 
-VERSION = "1.7.1"
+VERSION = "1.8.0"
 HOME = os.path.expanduser("~")
 CONF_HOME = os.environ.get("XDG_CONFIG_HOME", HOME + "/.config")
 STATE_HOME = os.environ.get("XDG_STATE_HOME", HOME + "/.local/state")
@@ -79,6 +79,23 @@ class PoolTooSmall(Problem):
 
 def note(msg):
     print("note: " + msg)
+
+
+def progress(msg=""):
+    """One line that the next one replaces, only in a terminal. Without `msg` it is wiped."""
+    if sys.stdout.isatty():
+        width = shutil.get_terminal_size().columns - 1       # a line that wraps could not be replaced
+        print("\r\033[K" + msg[:width], end="", flush=True)
+
+
+def ago(seconds):
+    """A length of time in words, in at most two units."""
+    n = max(int(seconds), 0)
+    if n < 60:
+        return "%d s" % n
+    if n < 3600:
+        return "%d min" % (n // 60)
+    return "%d h %d min" % (n // 3600, n % 3600 // 60) if n < 86400 else "%d d %d h" % (n // 86400, n % 86400 // 3600)
 
 
 def run(cmd, **kw):
@@ -197,6 +214,11 @@ def card():
         if read(d + "/vendor") == "0x1002" and v.isdigit() and int(v) > size:
             best, size = d, int(v)
     return best
+
+
+def vram_used():
+    c = card()
+    return int(read(c + "/mem_info_vram_used", "0")) if c else 0
 
 
 def meminfo(key):
@@ -354,6 +376,34 @@ def effective(s):
                                                              max(512, headroom if type(headroom) is int else 0))
     return {section: {k: v for k, v in keys.items() if v is not None and k not in s["unsupported"]}
             for section, keys in out.items()}
+
+
+def pinned(s):
+    """About how much RAM the server reserves while it runs."""
+    m = effective(s)["models"]
+    return (m["host-pool-mib"] + m["prefix-cache-mib"] + m.get("vision-cache-mib", 0)) * MIB + s["info"]["embed"] + GIB
+
+
+def changed(s, path=None):
+    """["key=value"] for what differs from the defaults of a model, the active one unless named."""
+    path = path or s["active"]
+    if path not in s["models"]:
+        return []
+    usual = defaults(dict(s, active=path))
+    return ["%s=%s" % (k, scalar(v)) for section, keys in s["models"][path].items() for k, v in keys.items()
+            if k not in usual.get(section, {}) or usual[section][k] != v]
+
+
+def say_changes(old, new):
+    """Every setting that differs, the ones that follow from another included."""
+    flat = lambda s: {(section, k): v for section, keys in effective(s).items() for k, v in keys.items()}
+    before, after = flat(old), flat(new)
+    show = lambda c, at: scalar(c[at]) if at in c else "not set"
+    diff = differences(before, after)
+    for at in diff:
+        print("%s: %s -> %s" % (at[1], show(before, at), show(after, at)))
+    if not diff:
+        print("no setting got another value")
 
 
 UNSET = object()                    # in change(): back to the default
@@ -547,12 +597,10 @@ def setup(model, image=None, old=None, info=None):
     s["vram"] = int(read(c + "/mem_info_vram_total"))
     s["held"] = max(int(read(c + "/mem_info_vram_used", "0")), 300 * MIB)
     s, kept = with_file_changes(s)
-    m = effective(s)["models"]
-    pinned = (m["host-pool-mib"] + m["prefix-cache-mib"] + m.get("vision-cache-mib", 0)) * MIB + info["embed"] + GIB
-    ram = meminfo("MemTotal")
-    if pinned > ram - 8 * GIB:
+    need, ram = pinned(s), meminfo("MemTotal")
+    if need > ram - 8 * GIB:
         raise Problem("%s is too big for this PC: it would pin %s of %s of RAM. Nothing was changed."
-                      % (os.path.basename(model), gib(pinned), gib(ram)))
+                      % (os.path.basename(model), gib(need), gib(ram)))
     if check(s):
         s = leave_out_newer(s)
     save(s)
@@ -560,7 +608,7 @@ def setup(model, image=None, old=None, info=None):
     print("image   %s, built %s%s" % (s["image"], built[0][:10], rev))
     print("model   %s" % os.path.basename(model))
     print("VRAM    %s, %s already used by the desktop" % (gib(s["vram"]), gib(s["held"])))
-    print("RAM     about %s of %s will be reserved while it runs" % (gib(pinned), gib(ram)))
+    print("RAM     about %s of %s will be reserved while it runs" % (gib(need), gib(ram)))
     print("config  %s" % config_file(model).replace(HOME, "~"))
     if kept:
         say_kept(s, kept)
@@ -568,15 +616,16 @@ def setup(model, image=None, old=None, info=None):
 
 
 def cmd_list(a):
-    active = load()["active"] if saved() else ""
+    s = load() if saved() else {"active": "", "models": {}}
     found = models()
     if not found:
         raise Problem("no .rad files under ~/Models")
     w = max(len(os.path.basename(m)) for m in found)
-    print("  %-*s  %9s  %s" % (w, "NAME", "SIZE", "FOLDER"))
+    print("  %-*s  %9s  %-10s  %s" % (w, "NAME", "SIZE", "SETTINGS", "FOLDER"))
     for m in found:
-        print("%s %-*s  %9s  %s" % ("*" if m == active else " ", w, os.path.basename(m), gib(os.path.getsize(m)),
-                                    os.path.dirname(m).replace(HOME, "~")))
+        n = len(changed(s, m))
+        print("%s %-*s  %9s  %-10s  %s" % ("*" if m == s["active"] else " ", w, os.path.basename(m), gib(os.path.getsize(m)),
+                                           "%d changed" % n if n else "default", os.path.dirname(m).replace(HOME, "~")))
 
 
 def cmd_show(a):
@@ -617,8 +666,8 @@ def cmd_use(a):
             os.rename(STATE + "/" + state_name(moved), STATE + "/" + state_name(model))
             save(s)
         if switched:
-            mine = ["%s=%s" % (k, scalar(v)) for keys in changes(s).values() for k, v in keys.items()]
-            print("changed " + (", ".join(mine) if mine else "nothing yet for this model, so it uses the defaults"))
+            print("changed " + (", ".join(changed(s)) or "nothing yet for this model, so it uses the defaults"))
+            print("\nswitched from %s to %s" % (os.path.basename(old["active"]), os.path.basename(model)))
     except Problem as e:
         if not was_up:
             raise
@@ -644,15 +693,21 @@ def is_active():
 
 
 def stop():
-    docker("stop", "-t", "90", BOX)
+    ran = docker("stop", "-t", "90", BOX).returncode == 0
     docker("rm", "-f", BOX)
+    used = vram_used()
+    for _ in range(15 if ran else 0):   # the driver gives the VRAM back a moment later
+        time.sleep(.2)
+        before, used = used, vram_used()
+        if before - used < 10 * MIB:
+            break
 
 
 def config_in_box(s):
     return "/config/" + os.path.basename(config_file(s["active"]))
 
 
-def journal(n=30):
+def journal(n):
     r = docker("logs", "--tail", str(n), BOX)
     return r.stdout + r.stderr
 
@@ -665,6 +720,38 @@ def healthy(s):
         return False
 
 
+def stats(s):
+    """What the server counts about itself. {} when it does not say."""
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:%d/stats" % s["port"], timeout=3) as r:
+            d = json.load(r)
+            return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def average(s):
+    """(tok/s writing, share of drafts accepted) since the server started; 0 when unknown. /stats only has the last seconds."""
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:%d/metrics" % s["port"], timeout=3) as r:
+            n = {k: float(v) for k, v in re.findall(r"^radiance:(\w+)\{[^}]*\} ([\d.e+-]+)$", r.read().decode(errors="replace"), re.M)}
+    except (OSError, ValueError):
+        return 0, 0
+    share = lambda a, b: n.get(a, 0) / n[b] if n.get(b) else 0
+    return share("decode_tokens_total", "engine_step_seconds_decode_total"), share("draft_accepted_total", "draft_tokens_total")
+
+
+def fingerprint(s):
+    """Marks the container, to see later whether the settings changed since it started."""
+    return hashlib.sha256((s["image"] + "\n" + render(s)).encode()).hexdigest()[:16]
+
+
+def since(stamp):
+    """Seconds since a time as Docker writes it, or None."""
+    m = re.match(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)[\d.]*Z", stamp)
+    return time.time() - datetime.datetime.fromisoformat(m.group(1) + "+00:00").timestamp() if m else None
+
+
 POOL_HINT = re.compile(r"host-pool-mib|do not fit|does not fit|pinned host pool|insufficient", re.I)
 
 
@@ -673,7 +760,12 @@ def start(s, quiet=False, timeout=900):
     def failed(why):
         return (PoolTooSmall if POOL_HINT.search(why) else Problem)(why)
 
-    quiet = quiet or not sys.stdout.isatty()
+    def broke(what):
+        log = journal(1000)
+        stop()
+        # only the end decides: ordinary lines before it mention the pool too
+        return (PoolTooSmall if POOL_HINT.search("\n".join(log.splitlines()[-30:])) else Problem)(what + "\n" + log)
+
     err = check(s)
     if err:
         raise failed("radiance rejects the config:\n" + err)
@@ -682,27 +774,76 @@ def start(s, quiet=False, timeout=900):
     if healthy(s):
         raise Problem(port_taken(s))
     r = docker("run", "-d", "--name", BOX, "--restart", "on-failure:3", "--stop-timeout", "90",
-               "--log-opt", "max-size=20m", *box_args(s["active"]), s["image"], "--config", config_in_box(s))
+               "--log-opt", "max-size=20m", "--label", "radiance.settings=" + fingerprint(s),
+               *box_args(s["active"]), s["image"], "--config", config_in_box(s))
     if r.returncode:
         docker("rm", "-f", BOX)
-        raise failed(r.stderr)
+        raise failed("Docker could not start it:\n" + r.stderr)
     t0 = time.time()
     while time.time() - t0 < timeout:
         if healthy(s):
             if not quiet:
-                print("\rready in %.0f s                " % (time.time() - t0))
+                progress()
+                print("ready in %.0f s" % (time.time() - t0))
             return
         st = box("{{.State.Status}} {{.RestartCount}}").split()
         if not st or st[0] in ("exited", "dead") or st[-1] not in ("0", "value>"):
-            log = journal()
-            stop()
-            raise failed(log or "the container disappeared")
+            raise broke("it stopped while loading")
         if not quiet:
-            print("\rloading... %.0f s" % (time.time() - t0), end="", flush=True)
+            progress("loading... %.0f s   VRAM %.1f of %s" % (time.time() - t0, vram_used() / GIB, gib(s["vram"])))
         time.sleep(1)
-    log = journal()
-    stop()
-    raise failed("no answer after %d s\n%s" % (timeout, log))
+    raise broke("no answer after %d s" % timeout)
+
+
+def reason(e):
+    """The line of a failed start that says why. radiance ends with general errors; the real one comes before its report."""
+    lines = [l for l in str(e).splitlines() if l.strip()] or ["no reason given"]
+    errors = [l for l in lines if re.match(r"E |docker: ", l) and not re.search(r"startup stopped:|not loaded:|no model started", l)]
+    if not errors:
+        report = next((n for n, l in enumerate(lines) if "STARTUP REPORT" in l), 0)
+        errors = [l for l in lines[:report] if l.startswith("W ")][-1:] or [l for l in lines if l.startswith("E ")]
+    return re.sub(r"^[EW] -*|^docker: ", "", errors[0] if errors else lines[0])
+
+
+def explain(e):
+    """A failed start for the user: the reason, what to do, then the end of the log."""
+    why, lines = reason(e), [l for l in str(e).splitlines() if l.strip()] or [""]
+    if isinstance(e, PoolTooSmall):
+        fix = "close programs that use much RAM or VRAM. If that is not enough: radiance config set max-num-seqs=1"
+    elif "rejects the config" in lines[0]:
+        fix = "radiance config shows what you changed; radiance config unset KEY takes one back"
+    elif re.search(r"host memory|host-headroom", why):
+        fix = "close programs that use much RAM"
+    elif re.search(r"out of memory|VRAM", why, re.I):
+        fix = "close programs that use VRAM, then measure the card again: radiance use"
+    elif len(lines) == 1:
+        return why                   # a plain message that says it all
+    else:
+        fix = "radiance doctor looks for problems with this PC; radiance serve shows the whole log"
+    log = "".join("\n  " + l[:300] for l in lines[1:][-8:])
+    return "reason  %s\nfix     %s%s" % (why, fix, "\n\nlast lines of the log:" + log if log else "")
+
+
+def tokens(n):
+    return "%dK" % (n // 1024) if type(n) is int and n >= 1024 and n % 1024 == 0 else str(n)
+
+
+def setup_line(s):
+    """The active model's main settings on one line."""
+    drafter = {"dflash2": "DFlash2", "mtp": "MTP", "none": "none"}[s["info"]["drafter"]]
+    return "context %s, pictures %s, drafter %s" % (tokens(effective(s)["models"].get("max-model-len")),
+                                                    "yes" if s["info"]["vision"] else "no", drafter)
+
+
+def memory(s, d):
+    """The VRAM and RAM lines. `d`: what stats() returned, {} when the server is off."""
+    x = d.get("experts") or {}
+    on_card = next((t["bytes"] for t in x.get("tiers") or [] if t.get("name") == "vram"), 0)
+    part = ", %s of it experts (%.0f%% of them, the rest are in RAM)" % (gib(on_card), 100 * on_card / x["bytes"]) \
+        if on_card and x.get("bytes") else ""
+    if card():
+        print("VRAM       %.1f of %s used%s" % (vram_used() / GIB, gib(s["vram"]), part))
+    print("RAM        %s%s available" % ("about %s reserved by the server, " % gib(pinned(s)) if d else "", gib(meminfo("MemAvailable"))))
 
 
 def where(s):
@@ -712,24 +853,42 @@ def where(s):
 def bring_up(s):
     """Start the server for the user. When the experts need more RAM than estimated, retry with more, within reason."""
     chosen = "host-pool-mib" in changes(s).get("models", {})
+    print("starting %s (%s)" % (os.path.basename(s["active"]), gib(s["info"]["total"])))
+    print("%s, your changes: %s" % (setup_line(s), ", ".join(changed(s)) or "none"), flush=True)
     for retries in (3, 2, 1, 0):
         try:
             start(s)
-            return where(s)
+            print()
+            return summary(s)
         except Problem as e:
+            progress()
             pool = effective(s)["models"].get("host-pool-mib", 0) + 1024
             if not isinstance(e, PoolTooSmall) or chosen or not retries or pool * MIB >= meminfo("MemTotal") - 11 * GIB:
-                hint = "\nYou chose host-pool-mib yourself. To let radiance work it out: radiance config unset host-pool-mib"
-                raise Problem("the server did not start.\n\n%s%s" % (e, hint if chosen and isinstance(e, PoolTooSmall) else "")) from None
-        print("\nthe experts need more RAM; retrying with %d MiB" % pool)
+                hint = "\n\nYou chose host-pool-mib yourself. To let radiance work it out: radiance config unset host-pool-mib"
+                raise Problem("the server did not start.\n\n%s%s" % (explain(e), hint if chosen and isinstance(e, PoolTooSmall) else "")) from None
+        print("the experts need more RAM; retrying with %d MiB" % pool)
         s["pool-extra-mib"] += 1024
+
+
+def summary(s):
+    """What the user has now that the server runs."""
+    memory(s, stats(s))
+    where(s)
+    print("next       radiance chat, or radiance connect to use it in another app")
+
+
+def say_outdated(s):
+    mark = box('{{index .Config.Labels "radiance.settings"}}')
+    if re.fullmatch("[0-9a-f]{16}", mark) and mark != fingerprint(s):
+        note("the settings changed since it started; apply them with: radiance restart")
 
 
 def cmd_start(a):
     s = load()
     if is_active() and healthy(s):
-        print("already running")
-        return where(s)
+        print("already running: %s\n%s\n" % (os.path.basename(s["active"]), setup_line(s)))
+        summary(s)
+        return say_outdated(s)
     bring_up(s)
 
 
@@ -739,8 +898,11 @@ def cmd_restart(a):
 
 def cmd_stop(a):
     if box("{{.State.Status}}"):
+        vram, ram = vram_used(), meminfo("MemAvailable")
         stop()
-        print("stopped")
+        freed = ["%s of %s" % (gib(n), what) for n, what in ((vram - vram_used(), "VRAM"), (meminfo("MemAvailable") - ram, "RAM"))
+                 if n > 100 * MIB]          # less is other programs coming and going
+        print("stopped" + (", freed " + " and ".join(freed) if freed else ""))
     else:
         print("not running")
 
@@ -764,17 +926,40 @@ def cmd_serve(a):
 def cmd_status(a):
     s = load()
     st, up = box("{{.State.Status}}"), healthy(s)
-    now = "running" if st == "running" and up else "loading" if st in ("running", "restarting") else "stopped"
-    print("server  %s" % now)
-    if now == "stopped" and up:
-        print("        " + port_taken(s))
-    print("model   %s" % os.path.basename(s["active"]))
-    c = card()
-    if c:
-        print("VRAM    %.1f of %.1f GiB used" % (int(read(c + "/mem_info_vram_used", "0")) / GIB, s["vram"] / GIB))
-    print("RAM     %.1f GiB available" % (meminfo("MemAvailable") / GIB))
+    now = "running" if st == "running" and up else "loading" if st in ("running", "restarting", "created") else "stopped"
+    d, more = stats(s) if now == "running" else {}, ""
+    if d:
+        busy, waiting = d.get("running") or 0, d.get("waiting") or 0
+        more = " for %s, %s%s" % (ago(d.get("uptime_s") or 0), "answering %d" % busy if busy else "idle",
+                                  ", %d waiting" % waiting if waiting else "")
+    elif now == "loading":
+        t = since(box("{{.State.StartedAt}}"))
+        more = " for " + ago(t) if t is not None else ""
+    elif st in ("exited", "dead"):
+        code, t = box("{{.State.ExitCode}}"), since(box("{{.State.FinishedAt}}"))
+        if code not in ("", "0", "143"):         # 143: told to stop, as when the PC shuts down
+            now, more = "crashed", " (exit code %s)" % code
+        more = (" %s ago" % ago(t) if t is not None else "") + more
+    print("server     " + now + more)
+    if now == "crashed":
+        print("           why: radiance logs   start it again: radiance start")
+    elif now == "stopped":
+        print("           " + (port_taken(s) if up else "start it with: radiance start"))
+    else:
+        again = box("{{.RestartCount}}")
+        if again not in ("", "0"):
+            print("           it crashed and was started again, %s time(s). Why: radiance logs" % again)
+    print("model      %s" % os.path.basename(s["active"]))
+    print("settings   %s, %s changed" % (setup_line(s), len(changed(s)) or "none"))
+    if d.get("total_requests"):
+        print("answered   %d since it started" % d["total_requests"])
+        rate, accepted = average(s)
+        if rate:
+            print("speed      %.0f tok/s writing on average%s" % (rate, ", %.0f%% of drafts accepted" % (100 * accepted) if accepted else ""))
+    memory(s, d)
     if now == "running":
         where(s)
+        say_outdated(s)
     sys.exit(0 if now == "running" else 3)
 
 
@@ -1295,11 +1480,14 @@ def filler(tokens):
     return "Notes %s: %s.\n\nReply with the single word OK." % (uuid.uuid4(), " ".join(out))
 
 
-def measure(s, reps=2, long_tokens=16000):
+def measure(s, reps=2, long_tokens=16000, say="measuring"):
     """(decode tok/s, prefill tok/s, draft acceptance), after an unmeasured warm-up round."""
+    steps, done = (reps + 1) * len(PROMPTS) + 3, 0
     toks = ms = drafted = accepted = 0
     for rep in range(reps + 1):
         for i, p in enumerate(PROMPTS):
+            done += 1
+            progress("%s, %s, step %d of %d" % (say, "writing" if rep else "warming up", done, steps))
             t = ask_once(s, p, max_tokens=384, seed=100 * rep + i)["timings"]
             if rep:
                 toks += max(t["predicted_n"] - 1, 0)
@@ -1308,10 +1496,13 @@ def measure(s, reps=2, long_tokens=16000):
                 accepted += t.get("draft_n_accepted", 0)
     pt = pm = 0
     for rep in range(3):
+        done += 1
+        progress("%s, reading, step %d of %d" % (say, done, steps))
         t = ask_once(s, filler(long_tokens), max_tokens=4, chat_template_kwargs={"enable_thinking": False})["timings"]
         if rep and t["prompt_ms"]:
             pt += t["prompt_n"]
             pm += t["prompt_ms"]
+    progress()
     return toks * 1000 / ms, pt * 1000 / pm if pm else 0.0, accepted / drafted if drafted else 0.0
 
 
@@ -1320,12 +1511,31 @@ def line(name, m):
           % (name, m[0], m[1], 100 * m[2]), flush=True)
 
 
+def last_tune(s):
+    """(decode, prefill, date) of the settings the last `tune` ended with, or None."""
+    try:
+        log = json.loads(read(state(s, TUNED)))
+        kept = [x for x in log if x.get("kept")]
+        if not kept and not any("kept" in x or x["name"].startswith("  again") for x in log):
+            kept = log[:1]           # from before 1.8.0, and nothing won: the first test is what stayed
+        return kept[0]["decode"], kept[0]["prefill"], time.strftime("%Y-%m-%d", time.localtime(os.path.getmtime(state(s, TUNED))))
+    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError):
+        return None
+
+
 def cmd_bench(a):
     s = load()
     if not healthy(s):
         raise Problem("the server is not running. Start it: radiance start")
     print("measuring, this takes a few minutes")
-    line("this server" if is_active() else "the other server on this port", measure(s))
+    ours, m = is_active(), measure(s)
+    line("this server" if ours else "the other server on this port", m)
+    last = last_tune(s) if ours else None
+    if last and all(last[:2]):
+        compare = lambda new, old: "%.0f%% %s" % (abs(100 * new / old - 100), "faster" if new >= old else "slower")
+        print("%-30s decode %6.1f tok/s   prefill %6.0f tok/s" % ("last tune, " + last[2], last[0], last[1]))
+        print("now %s at writing and %s at reading. One measurement can be off by about 10%%"
+              % (compare(m[0], last[0]), compare(m[1], last[1])))
 
 
 def tune_groups(s):
@@ -1347,21 +1557,29 @@ def cmd_tune(a):
     s = load()
     print("Each test restarts the server. Leave the PC alone meanwhile: music, monitors and browsers change the numbers.")
     print("A change is kept only when it is at least 3% faster twice in a row.\n")
-    log = []
+    log, began, done = [], time.time(), 0
+    is_new = lambda t, wanted: any(effective(t)["models"].get(k) != v for k, v in wanted.items())
+    tests = 1 + sum(is_new(s, wanted) for group in tune_groups(s) for _, wanted in group)
+    print("%d tests, and two more each time one looks faster" % tests, flush=True)
 
     def trial(t, name):
+        nonlocal done
+        left = ", about %s left" % ago((time.time() - began) / done * (tests - done)) if done else ""
+        done += 1
+        say = "test %d of %d%s: %s" % (done, tests, left, name.strip())
+        progress(say + ", starting")
         try:
             start(t, quiet=True)
         except Problem as e:
-            why = [l for l in str(e).splitlines() if re.search(r"error|refus|cannot|fit", l, re.I)]
-            print("%-30s does not start: %s" % (name, (why or ["no reason given"])[0][:110]))
+            progress()
+            print("%-30s does not start: %s" % (name, reason(e)[:110]))
             return None
-        m = measure(t)
+        m = measure(t, say=say)
         line(name, m)
         log.append({"name": name, "decode": m[0], "prefill": m[1]})
         return m
 
-    good, failed = s, None
+    good, failed, best = s, None, None
     try:
         best = trial(good, "now")
         if not best:
@@ -1369,14 +1587,14 @@ def cmd_tune(a):
         for group in tune_groups(s):
             win = None
             for name, wanted in group:
-                now = effective(good)["models"]
-                if all(now.get(k) == v for k, v in wanted.items()):
+                if not is_new(good, wanted):
                     continue                         # already set
                 t = change(good, {("models", k): v for k, v in wanted.items()})
                 m = trial(t, name)
                 if m and better(m, best) and (win is None or m[0] > win[1][0]):
                     win = (name, m, t)
             if win:                                  # measure both once more, one right after the other
+                tests += 2
                 old, new = trial(good, "  again: without it"), trial(win[2], "  again: " + win[0])
                 if old and new and better(new, old):
                     print("  -> keeping " + win[0])
@@ -1385,7 +1603,10 @@ def cmd_tune(a):
                     print("  -> not kept, it was chance")
                     best = old or best
     finally:
+        progress()
         save(good)
+        for x in log:                                # for `bench`
+            x["kept"] = bool(best) and (x["decode"], x["prefill"]) == best[:2]
         with open(state(s, TUNED), "w") as f:
             json.dump(log, f, indent=2)
         try:
@@ -1398,7 +1619,7 @@ def cmd_tune(a):
     else:
         print("\nchanged: " + ", ".join("%s=%s" % kv for kv in after.items() if before.get(kv[0]) != kv[1]))
     if failed:
-        raise Problem("the final restart failed:\n%s" % failed)
+        raise Problem("the final restart failed.\n\n%s" % explain(failed))
 
 
 def cmd_learn(a):
@@ -1408,7 +1629,12 @@ def cmd_learn(a):
     if not os.path.exists(state(s, STATS)):
         raise Problem("no expert statistics yet; use the model for a while first")
     with open(state(s, STATS)) as f:
-        json.load(f)                # refuse a half-written file
+        d = json.load(f)            # refuse a half-written file
+    if d.get("uptime_s"):           # radiance starts the counts again each time the server starts
+        seen = sum(n for k, n in (d.get("tokens") or {}).items() if k != "draft")
+        print("learning from the server's last run: %s, %s tokens" % (ago(d["uptime_s"]), format(seen, ",")))
+        if seen < 10000:
+            note("that is little. Better: use the model for a while without a restart, then learn again")
     shutil.copy2(state(s, STATS), state(s, PROFILE))
     save(s)
     print("placement now follows your own usage; restarting")
@@ -1679,7 +1905,14 @@ def cmd_config(a):
         return
     if a.action is None:
         path = config_file(s["active"])
-        print("# %s\n%s" % (path, read(path)))
+        print("# %s" % path)
+        mine = [(section, k) for section, keys in changes(s).items() for k in keys] + [("server", "port")] * (s["port"] != PORT)
+        usual, now = effective(change(s, {at: UNSET for at in mine})), effective(s)
+        mine = [(section, k) for section, k in mine if usual.get(section, {}).get(k) != now[section].get(k)]
+        for section, k in mine:
+            v = usual.get(section, {}).get(k)
+            print("# changed: %s, the default is %s" % (k, "not set" if v is None else scalar(v)))
+        print(("" if mine else "# nothing changed, all defaults\n") + read(path))
         return
     new = {}
     if a.action == "set":
@@ -1702,9 +1935,11 @@ def cmd_config(a):
         new = {(section, key): UNSET for section, keys in changes(s).items() for key in keys}
         new["server", "port"] = UNSET
     try:
-        apply(change(s, new))
+        after = change(s, new)
+        apply(after)
     except Refused as e:
         raise Problem("refused, nothing changed: %s" % e) from None
+    say_changes(s, after)
     say_saved()
 
 
@@ -1800,6 +2035,7 @@ def cmd_edit(a):
             print()
             sys.exit(1)
     print("changed for %s: %s" % (os.path.basename(s["active"]), ", ".join(keys)))
+    say_changes(s, new)
     say_saved()
 
 

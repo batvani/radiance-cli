@@ -18,7 +18,18 @@ class H(http.server.BaseHTTPRequestHandler):
         self.wfile.write(b)
 
     def do_GET(self):
-        self.rep({"status": "ok"})
+        if self.path == "/metrics":
+            b = "".join('radiance:%s{model_name="qwen4",engine="0"} %s\n' % x for x in (
+                ("decode_tokens_total", 984), ("engine_step_seconds_decode_total", "1.0e+01"), ("draft_tokens_total", 100), ("draft_accepted_total", 61))).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            return self.wfile.write(b)
+        if self.path != "/stats":
+            return self.rep({"status": "ok"})
+        G = 1 << 30
+        self.rep({"uptime_s": 7500, "running": 1, "waiting": 0, "total_requests": 12,
+                  "experts": {"bytes": 16 * G, "tiers": [{"name": "vram", "bytes": 6 * G}, {"name": "pinned", "bytes": 10 * G}]}})
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0))

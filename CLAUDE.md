@@ -49,6 +49,10 @@ script and the README table.
 - `size_pool()` sizes the pinned RAM for experts that do not fit beside a full context. Its 2400 MiB overhead is an
   estimate. If radiance says the pool is too small, `bring_up()` adds 1 GiB to `pool-extra-mib` and retries, up to three
   times. A `host-pool-mib` the user chose is never changed.
+- `/stats` on the server gives uptime, requests, speed and where the experts are. `stats()` returns {} when it fails, and
+  every line that needs it is then left out. `progress()` draws the replaceable line, only in a terminal.
+- `start()` raises the whole log; `explain()` turns it into a reason and a fix for the user.
+- The container carries the label `radiance.settings`, a hash of its image and config, so `status` knows when a restart is needed.
 - `edit` opens the active model's config file itself and turns the differences into settings. `parse_yaml()` only reads the layout that
   `render()` writes.
 - Paths inside the container: `/models` and `/config` (read-only), `/state` (writable).
@@ -62,6 +66,8 @@ script and the README table.
 - 8K prefill steps were much slower than 4K on the 6800 XT, so `tune` no longer tries them.
 - Ctrl+V in `chat` is a readline macro that types `@clip@` and triggers completion. It needs GNU readline;
   Python builds that use libedit get a message instead.
+- radiance starts `expert-stats.json` again at each server start, so `learn` only sees the last run. Use another
+  `XDG_STATE_HOME` for a try-out on the real card, or the user's counts are lost.
 - `gfx1030` is needed in the image: the published radiance image has no RDNA2 kernels.
 
 ## Measured

@@ -6,7 +6,7 @@ FAKE_MODE  words: old (image refuses newer keys), upstream (libr2d only), nocard
            newcard (kernels for another card), nocheck (the daemon goes off before --check), litter (an old container and old images)
 FAKE_POOL  MiB of host-pool-mib below which the server "fails" to start
 """
-import json, os, re, signal, subprocess, sys
+import json, os, re, signal, subprocess, sys, time
 
 a = sys.argv[1:]
 D, MODE = os.environ["FAKE_DIR"], os.environ.get("FAKE_MODE", "").split()
@@ -103,6 +103,8 @@ if a[0] == "run":                                                      # start t
         p = subprocess.Popen([sys.executable, here + "/../mock_server.py", host(a[-1])],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         b = {"st": "running", "rc": 0, "pid": p.pid, "log": "serving"}
+    b["mark"] = a[a.index("--label") + 1].split("=")[1]
+    b["at"] = time.strftime("%Y-%m-%dT%H:%M:%S.123456789Z", time.gmtime())
     json.dump(b, open(BOX, "w"))
     print("container-id")
     sys.exit()
@@ -111,7 +113,11 @@ if not os.path.exists(BOX):
     fail("Error: No such object")
 b = json.load(open(BOX))
 if a[0] == "inspect":
-    print(a[2].replace("{{.State.Status}}", b["st"]).replace("{{.RestartCount}}", str(b["rc"])))
+    out = a[2]
+    for k, v in {"{{.State.Status}}": b["st"], "{{.RestartCount}}": str(b["rc"]), "{{.State.StartedAt}}": b["at"], "{{.State.FinishedAt}}": b["at"],
+                 "{{.State.ExitCode}}": str(b.get("code", 0)), '{{index .Config.Labels "radiance.settings"}}': b["mark"]}.items():
+        out = out.replace(k, v)
+    print(out)
 elif a[0] == "logs":
     fail(b["log"], 0)
 elif a[0] == "stop" and b["pid"]:

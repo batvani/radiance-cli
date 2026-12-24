@@ -40,8 +40,8 @@ If you also have the original `radiance` program installed, the one that comes f
 
 | Command | What it does |
 |---|---|
-| `start`, `stop`, `restart` | Control the server. `stop` frees the VRAM |
-| `status`, `logs [-f]` | State and log |
+| `start`, `stop`, `restart` | Control the server. `start` shows what you got, `stop` how much VRAM and RAM it freed |
+| `status`, `logs [-f]` | What the server is doing, its speed and memory, and whether it crashed; its log |
 | `serve` | Run in this terminal until Ctrl+C |
 | `run "question"` | One question, nothing is remembered. `--image FILE`, `--no-think` |
 | `chat [FILE ...]` | Chat with pictures, PDFs, office and text files. Deleted when you leave |
@@ -49,9 +49,9 @@ If you also have the original `radiance` program installed, the one that comes f
 | `list`, `show [MODEL]`, `use [MODEL]` | Your models. Part of a name is enough. Every file, so every quant, has its own config |
 | `config`, `config set KEY=VALUE`, `unset`, `reset`, `keys` | Settings. Values radiance refuses change nothing |
 | `edit` | Open the config in your text editor (`$EDITOR`, or nano). It is checked when you close it. You can also change the file in `~/.config/radiance/` yourself: the next command checks it and keeps your changes |
-| `bench` | Measure writing and reading speed |
+| `bench` | Measure writing and reading speed, and compare it with the last `tune` |
 | `tune` | Try speed settings and keep one only if it is at least 3% faster twice |
-| `learn` | Keep the experts your own prompts use in VRAM |
+| `learn` | Keep the experts your own prompts use in VRAM. It only knows the server's last run, so use the model for a while first |
 | `clear [--yes]` | Go through everything that built up and ask before deleting each: files of models that are gone, temporary folders, stopped containers, old images, and the counts of the model in use |
 | `doctor` | Look for BIOS, driver and memory problems, such as Resizable BAR, the RAM's XMP profile and the PCIe slot |
 | `--config FILE.yaml [--check]` | The original program, run inside Docker |

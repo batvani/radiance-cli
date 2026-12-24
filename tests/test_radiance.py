@@ -75,6 +75,57 @@ class Server(Case):
         self.assertIn("stopped", self.cli("status", code=3))
         self.assertIn("not running", self.cli("stop"))
 
+    def test_start_and_status_say_what_you_have(self):
+        self.cli("config", "set", "temp=0.7")
+        out = self.cli("start")
+        for part in ("starting qwen4-35b-test.rad (", "context 128K, pictures yes, drafter DFlash2, your changes: temp=0.7", "ready in",
+                     "VRAM       14.2 of 16.0 GiB used, 6.0 GiB of it experts (38% of them", "16.2 GiB available", "radiance chat"):
+            self.assertIn(part, out)
+        self.assertNotIn("\033", out)                            # nothing for terminals when it is piped
+        out = self.cli("status")
+        for part in ("running for 2 h 5 min, answering 1", "1 changed", "answered   12", "98 tok/s writing on average, 61% of drafts"):
+            self.assertIn(part, out)
+        self.assertNotIn("settings changed since", out)
+        self.cli("config", "set", "temp=0.6")
+        self.assertIn("settings changed since it started", self.cli("status"))
+        self.assertIn("settings changed since it started", self.cli("start"))
+        self.cli("restart")
+        self.assertNotIn("settings changed since", self.cli("status"))
+        self.assertIn("freed 12.0 GiB of VRAM and 15.0 GiB of RAM", self.cli("stop"))
+
+    def box(self, **new):
+        """Change what Docker says about the container."""
+        with open(self.dir + "/box.json") as f:
+            b = json.load(f)
+        with open(self.dir + "/box.json", "w") as f:
+            json.dump(dict(b, **new), f)
+        return b
+
+    def test_status_tells_a_crash_from_a_stop(self):
+        self.cli("start")
+        b = self.box(rc=2)
+        self.assertIn("started again, 2 time(s)", self.cli("status"))
+        os.kill(b["pid"], signal.SIGKILL)
+        time.sleep(.2)
+        self.box(rc=0)
+        self.assertRegex(self.cli("status", code=3), r"loading for \d+ s")
+        self.box(st="exited", code=139)
+        self.assertRegex(self.cli("status", code=3), r"crashed \d+ s ago \(exit code 139\)\n.*radiance logs")
+        self.box(code=143)
+        self.assertRegex(self.cli("status", code=3), r"stopped \d+ s ago\n.*radiance start")
+
+    def test_a_failed_start_gives_the_reason_first(self):
+        out = self.cli("start", code=1, FAKE_POOL="999999")
+        self.assertIn("reason  the experts do not fit: raise --host-pool-mib\nfix     close programs", out)
+        self.assertIn("last lines of the log:", out)
+        r = run_cli.load()
+        out = r.explain(r.Problem("it stopped while loading\nI one\nE --kernels: none fit\nE second"))
+        self.assertTrue(out.startswith("reason  kernels: none fit\nfix     radiance doctor"), out)
+        end = "\nI STARTUP REPORT\nW startup report: slow disk\nE startup stopped: out of memory (the reason is said above)\nE no model started"
+        self.assertEqual(r.reason("it stopped while loading\nW other\nW short of 14 GiB" + end), "short of 14 GiB")
+        self.assertEqual(r.reason("it stopped while loading\nW short\nE --embedding-placement ram: no room" + end), "embedding-placement ram: no room")
+        self.assertEqual(r.explain(r.Problem("another server is using port 8000. Stop it first")), "another server is using port 8000. Stop it first")
+
     def test_config_is_local_and_has_the_context(self):
         self.cli("start")
         self.assertIn('host: "127.0.0.1"', self.config())
@@ -334,6 +385,23 @@ class Settings(Case):
         self.assertEqual(self.config(), before)
 
 
+    def test_says_what_changed(self):
+        self.assertIn("nothing changed, all defaults", self.cli("config"))
+        out = self.cli("config", "set", "temp=0.7", "max-model-len=32768")
+        self.assertIn("temp: 1.0 -> 0.7\n", out)
+        self.assertIn("max-model-len: 131072 -> 32768\n", out)
+        self.assertRegex(out, r"host-pool-mib: \d+ -> \d+")      # follows from the context
+        self.assertIn("no setting got another value", self.cli("config", "set", "temp=0.7"))
+        self.assertIn("# changed: temp, the default is 1.0\n", self.cli("config"))
+        self.assertRegex(self.cli("list"), r"\* qwen4-35b-test.rad .* 2 changed ")
+        self.assertIn("temp: 0.7 -> 1.0", self.cli("config", "unset", "temp"))
+        self.cli("config", "set", "max-model-len=131072")         # the default itself is not a change
+        self.assertIn("nothing changed, all defaults", self.cli("config"))
+        self.assertRegex(self.cli("list"), r"\* qwen4-35b-test.rad .* default ")
+        self.model("swift-qwen4.rad")
+        self.assertIn("switched from qwen4-35b-test.rad to swift-qwen4.rad", self.cli("use", "swift"))
+
+
 class Edit(Case):
     def edit(self, *seds, keys=b"\x04", code=0):
         """Run `radiance edit` with an editor that applies the next sed script each time it opens."""
@@ -407,8 +475,13 @@ class Edit(Case):
 class Speed(Case):
     def test_tune_keeps_only_the_winner(self):
         self.cli("start")
-        self.assertIn("num-speculative-tokens=7", self.cli("tune"))
+        out = self.cli("tune")
+        self.assertIn("num-speculative-tokens=7", out)
+        self.assertIn("5 tests, and two more", out)
         self.assertNotIn("draft-suffix", self.config())
+        out = self.cli("bench")
+        self.assertIn("last tune, 2", out)
+        self.assertIn("now 0% faster at writing", out)            # compared with the winner, not with the first test
 
     def test_learn_and_clear(self):
         self.cli("start")
@@ -416,8 +489,10 @@ class Speed(Case):
         state += os.listdir(state)[0]
         self.assertIn("no expert statistics", self.cli("learn", code=1))
         with open(state + "/expert-stats.json", "w") as f:
-            f.write("{}")
-        self.cli("learn")
+            json.dump({"uptime_s": 1159.4, "tokens": {"prefill": 4000, "decode": 1200, "mixed": 0, "draft": 9999}}, f)
+        out = self.cli("learn")
+        self.assertIn("last run: 19 min, 5,200 tokens", out)
+        self.assertIn("that is little", out)
         self.assertIn("expert-profile", self.config())
         self.assertIn("nothing was deleted", self.cli("clear"))
         self.assertEqual(len(os.listdir(state)), 2)

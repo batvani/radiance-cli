@@ -16,12 +16,18 @@ if __name__ == "__main__":
     q = load()
     card = os.environ["FAKE_DIR"] + "/card"
     os.makedirs(card, exist_ok=True)
-    for k, v in {"mem_info_vram_total": 17163091968, "mem_info_vis_vram_total": 17163091968,
-                 "mem_info_vram_used": 2388631552, "current_link_width": 16}.items():
-        with open(card + "/" + k, "w") as f:
-            f.write(str(v))
-    q.card = lambda: card
-    q.meminfo = lambda key: int(31.2 * q.GIB)
+
+    def on():                                   # a running server takes memory
+        return os.path.exists(os.environ["FAKE_DIR"] + "/box.json")
+
+    def pretend_card():
+        for k, v in {"mem_info_vram_total": 17163091968, "mem_info_vis_vram_total": 17163091968,
+                     "mem_info_vram_used": 2388631552 + on() * 12 * q.GIB, "current_link_width": 16}.items():
+            with open(card + "/" + k, "w") as f:
+                f.write(str(v))
+        return card
+    q.card = pretend_card
+    q.meminfo = lambda key: int(31.2 * q.GIB) - (key == "MemAvailable" and on()) * 15 * q.GIB
     q.gid = lambda name: "105"
     q.PORT = int(os.environ["FAKE_PORT"])       # a free port instead of 8000
     try:
