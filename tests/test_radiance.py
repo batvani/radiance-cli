@@ -535,6 +535,16 @@ class Speed(Case):
         self.cli("start")
         self.assertIn("this server: writing 100.0 tok/s, reading 2000 tok/s, 60% of drafts accepted", self.cli("bench"))
 
+    def test_bench_runs(self):
+        self.assertIn("1 or more", self.cli("bench", "--runs", "0", code=2))
+        self.cli("start")
+        self.cli("bench")
+        one = len(self.requests())
+        out = self.cli("bench", "--runs", "2")
+        self.assertEqual(len(self.requests()), 3 * one)
+        speed = ": writing 100.0 tok/s, reading 2000 tok/s, 60% of drafts accepted\n"
+        self.assertIn("this server, run 1" + speed + "this server, run 2" + speed + "average" + speed, out)
+
     def test_a_setting_can_be_left_out(self):
         self.cli("config", "set", "prefix-cache-mib=null")
         self.assertIn("reserved by the server", self.cli("start"))

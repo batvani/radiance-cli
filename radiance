@@ -31,7 +31,7 @@ Settings
   edit --default      change the defaults, for every model that has no value of its own
 
 Speed and problems
-  bench               measure decode and prefill speed
+  bench [--runs N]    measure decode and prefill speed, N times in a row
   learn               keep the experts your own prompts use in VRAM
   clear               find leftovers of this tool and delete them, one question each
   doctor              look for BIOS, driver and memory problems
@@ -44,7 +44,7 @@ Options: -h, --help (also after any command)   -V, --version
 import argparse, base64, copy, datetime, difflib, glob, hashlib, html, http.client, json, os, re, shlex, shutil, signal, socket, subprocess, sys, tempfile, time, types
 import urllib.error, urllib.parse, urllib.request, uuid, zipfile
 
-VERSION = "1.10.1"
+VERSION = "1.11.0"
 HOME = os.path.expanduser("~")
 CONF_HOME = os.environ.get("XDG_CONFIG_HOME", HOME + "/.config")
 STATE_HOME = os.environ.get("XDG_STATE_HOME", HOME + "/.local/state")
@@ -1538,13 +1538,22 @@ def measure(s, reps=2, long_tokens=16000):
 
 
 def cmd_bench(a):
+    if a.runs < 1:
+        raise Problem("--runs must be 1 or more", 2)
     s = load()
     if not healthy(s):
         raise Problem("the server is not running. Start it: radiance start")
-    print("measuring, this takes a minute or two")
-    decode, prefill, accepted = measure(s)
-    print("%s: writing %.1f tok/s, reading %.0f tok/s, %.0f%% of drafts accepted"
-          % ("this server" if is_active() else "the other server on this port", decode, prefill, 100 * accepted))
+    print("measuring, this takes a minute or two" + (" for each of the %d runs" % a.runs if a.runs > 1 else ""), flush=True)
+    server, runs = "this server" if is_active() else "the other server on this port", []
+
+    def show(name, decode, prefill, accepted):
+        print("%s: writing %.1f tok/s, reading %.0f tok/s, %.0f%% of drafts accepted" % (name, decode, prefill, 100 * accepted), flush=True)
+
+    for i in range(a.runs):
+        runs.append(measure(s))
+        show("%s, run %d" % (server, i + 1) if a.runs > 1 else server, *runs[-1])
+    if a.runs > 1:
+        show("average", *(sum(x) / a.runs for x in zip(*runs)))
     print("One measurement can be off by about 10%")
 
 
@@ -2158,6 +2167,7 @@ _radiance() {
         config)   [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=($(compgen -W "set unset reset keys" -- "$cur"));;
         chat)     compopt -o filenames; COMPREPLY=($(compgen -f -- "$cur"));;
         run)      COMPREPLY=($(compgen -W "--image --no-think" -- "$cur"));;
+        bench)    COMPREPLY=($(compgen -W "--runs" -- "$cur"));;
         edit)     COMPREPLY=($(compgen -W "--default" -- "$cur"));;
         clear)    COMPREPLY=($(compgen -W "--yes" -- "$cur"));;
         connect)  COMPREPLY=($(compgen -W "@APPS@" -- "$cur"));;
@@ -2211,7 +2221,8 @@ def parser():
     q = add("edit", cmd_edit, "Open the config in your text editor ($VISUAL, $EDITOR or nano). It is checked when you close it; "
         "a value radiance refuses changes nothing.")
     q.add_argument("--default", action="store_true", help="change the defaults instead, for every model that has no value of its own")
-    add("bench", cmd_bench, "Measure decode and prefill speed of the running server.")
+    q = add("bench", cmd_bench, "Measure decode and prefill speed of the running server.")
+    q.add_argument("--runs", type=int, default=1, metavar="N", help="measure N times in a row, and show each run and the average (default 1)")
     add("learn", cmd_learn, "Keep the experts your own prompts use in VRAM, then restart.")
     q = add("clear", cmd_clear, "Go through everything that built up and ask before deleting each: settings and counts of models "
             "that are gone, temporary folders, stopped containers, old radiance images, and what was recorded about "
