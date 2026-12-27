@@ -28,6 +28,7 @@ Settings
   config reset        drop every changed setting
   config keys         every setting radiance knows
   edit                open the config in your text editor; it is checked when you close it
+  edit --defaults     change the defaults, for every model that has no value of its own
 
 Speed and problems
   bench               measure decode and prefill speed
@@ -43,7 +44,7 @@ Options: -h, --help (also after any command)   -V, --version
 import argparse, base64, copy, datetime, difflib, glob, hashlib, html, http.client, json, os, re, shlex, shutil, signal, socket, subprocess, sys, tempfile, time, types
 import urllib.error, urllib.parse, urllib.request, uuid, zipfile
 
-VERSION = "1.9.0"
+VERSION = "1.10.0"
 HOME = os.path.expanduser("~")
 CONF_HOME = os.environ.get("XDG_CONFIG_HOME", HOME + "/.config")
 STATE_HOME = os.environ.get("XDG_STATE_HOME", HOME + "/.local/state")
@@ -327,8 +328,8 @@ def in_box(path):
     return "/state" + path[len(STATE):]
 
 
-def defaults(s):
-    """{section: {key: value}} worked out from the machine and the model. None: left out."""
+def built_in(s):
+    """{section: {key: value}} worked out from the machine and the model."""
     out = {
         "server": {"host": "127.0.0.1", "port": s["port"], "kernels": s["kernels"]},
         "memory": {"gpu-headroom-mib": 1024, "host-headroom-mib": 4096, "queue-reserve": 0},
@@ -362,6 +363,18 @@ def defaults(s):
         }}
     if os.path.exists(state(s, PROFILE)):
         out["models"]["expert-profile"] = in_box(state(s, PROFILE))
+    return out
+
+
+# worked out for each model or for this PC, so one value for all models would be wrong
+NO_DEFAULT = ("host", "port", "kernels", "model", "num-speculative-tokens", "host-pool-mib", "expert-stats", "expert-profile")
+
+
+def defaults(s):
+    """The built-in values with the user's own defaults on top. None: left out."""
+    out = built_in(s)
+    for section, keys in s.get("defaults", {}).items():
+        out.setdefault(section, {}).update(keys)
     return out
 
 
@@ -438,6 +451,8 @@ def change(s, new):
 
 
 def scalar(v):
+    if v is None:
+        return "null"
     if isinstance(v, bool):
         return "true" if v else "false"
     if isinstance(v, (int, float)):
@@ -448,16 +463,20 @@ def scalar(v):
 COMMENTS = {"queue-reserve": "            # one model: no idle queues, about 41 MiB of VRAM each"}
 
 
+def layout(c):
+    """The lines of a config file for {section: {key: value}}."""
+    out = []
+    for section, keys in c.items():
+        if section != "models":
+            out += [section + ":"] + ["  %s: %s%s" % (k, scalar(v), COMMENTS.get(k, "")) for k, v in keys.items()]
+    return out + ["models:", "  %s:" % MODEL_ID] + ["    %s: %s" % (k, scalar(v)) for k, v in c["models"].items()]
+
+
 def render(s):
-    c = effective(s)
-    model = c.pop("models")
     out = ["# The settings of %s, and of no other model" % os.path.basename(s["active"]),
            "# Change them here or with `radiance edit`. radiance checks them; a refused value is not used.",
            "# Delete a line to go back to its default. Your own comments are not kept."]
-    for section, keys in c.items():
-        out += [section + ":"] + ["  %s: %s%s" % (k, scalar(v), COMMENTS.get(k, "")) for k, v in keys.items()]
-    out += ["models:", "  %s:" % MODEL_ID] + ["    %s: %s" % (k, scalar(v)) for k, v in model.items()]
-    return "\n".join(out) + "\n"
+    return "\n".join(out + layout(effective(s))) + "\n"
 
 
 def check(s):
@@ -571,7 +590,8 @@ def leave_out_newer(s):
         if not err:
             break
     else:
-        raise Problem("radiance rejects the config:\n" + err)
+        raise Problem("radiance rejects the config:\n" + err +
+                      ("\nYour own defaults may not fit this model: radiance edit --defaults" if s.get("defaults") else ""))
     for key in list(left_out):       # keep every one it does know
         fewer = [k for k in left_out if k != key]
         if not check(dict(s, unsupported=fewer)):
@@ -584,7 +604,8 @@ def setup(model, image=None, old=None, info=None):
     """Measure the card and the model, write the config. `old`: the settings so far, whose changes and port stay."""
     old = old or {"models": {}, "port": free_port(PORT)}
     s = {"image": image or pick_image(), "active": model, "port": old["port"], "unsupported": [], "pool-extra-mib": 0,
-         "models": {model: {}, **old["models"]}, "written": old.get("written", {})}
+         "models": {model: {}, **old["models"]}, "written": old.get("written", {}),
+         "defaults": old.get("defaults", {})}
     r = docker("image", "inspect", "-f", '{{.Created}} {{index .Config.Labels "org.opencontainers.image.revision"}}', s["image"])
     if r.returncode:
         raise Problem("no Docker image called %s; see: docker images radiance" % s["image"])
@@ -1911,42 +1932,95 @@ def differences(before, after):
             if at not in before or at not in after or scalar(before[at]) != scalar(after[at])}
 
 
-def cmd_edit(a):
-    """Open the config file of the active model itself, so a closed window loses nothing that was saved."""
-    if not sys.stdin.isatty():
-        raise Problem("edit needs a terminal. For scripts: radiance config set KEY=VALUE", 2)
-    s = load()
+def in_editor(path, accept, drop):
+    """Open `path` until accept() does not refuse it, and return what that gives. drop() puts things back when the user gives up."""
     editor = shlex.split(os.environ.get("VISUAL") or os.environ.get("EDITOR") or "") or \
         [e for e in ("nano", "vim", "vi") if shutil.which(e)][:1]
     if not editor:
         raise Problem("no text editor found. Name yours: EDITOR=nano radiance edit")
-    path = config_file(s["active"])
     while True:
         try:
             failed = subprocess.call(editor + [path])
         except OSError as e:
             raise Problem("cannot open the editor %s: %s" % (editor[0], e.strerror))
         if failed:
-            save(s)
+            drop()
             raise Problem("the editor reported a problem, nothing changed")
         try:
-            new, keys = file_changes(s)
-            if not keys:
-                save(s)
-                print("nothing changed")
-                return
-            apply(new)
-            break
+            return accept()
         except Refused as e:
             print("refused, not in use: %s" % e)
         try:
             input("Enter opens it again, Ctrl+C drops your edit ")
         except (KeyboardInterrupt, EOFError):
-            save(s)
+            drop()
             print()
             sys.exit(1)
+
+
+def cmd_edit(a):
+    """Open the config file of the active model itself, so a closed window loses nothing that was saved."""
+    if not sys.stdin.isatty():
+        raise Problem("edit needs a terminal. For scripts: radiance config set KEY=VALUE", 2)
+    s = load()
+    if a.defaults:
+        return edit_defaults(s)
+
+    def accept():
+        new, keys = file_changes(s)
+        if keys:
+            apply(new)
+        return new, keys
+    new, keys = in_editor(config_file(s["active"]), accept, lambda: save(s))
+    if not keys:
+        save(s)
+        print("nothing changed")
+        return
     print("changed for %s: %s" % (os.path.basename(s["active"]), ", ".join(keys)))
     say_changes(s, new)
+    say_saved()
+
+
+def own_defaults(s, text):
+    """{section: {key: value}} for what `text` has different from the built-in values. A line that is gone is built-in again."""
+    usual = {(section, k): v for section, keys in built_in(s).items() for k, v in keys.items()}
+    own = {at: v for at, v in parse_yaml(text).items() if at not in usual or scalar(usual[at]) != scalar(v)}
+    out = changes(change(dict(s, models={s["active"]: {}}), own))
+    for _, key in own:
+        if key in NO_DEFAULT:
+            raise Refused("%s is worked out for each model or for this PC. To set it anyway: radiance config set %s=VALUE" % (key, key))
+    return out
+
+
+def edit_defaults(s):
+    """Let the user change the defaults, in a temporary file: settings.json keeps them."""
+    shown = {section: {k: v for k, v in keys.items() if k not in NO_DEFAULT} for section, keys in defaults(s).items()}
+    text = ["# The defaults for every model. A value you changed for one model stays as it is.",
+            "# Delete a line to go back to its built-in value. Your own comments are not kept."] + \
+        layout({section: keys for section, keys in shown.items() if keys})
+    with tempfile.TemporaryDirectory(prefix="radiance-") as folder:      # `clear` finds it after a crash
+        path = folder + "/config.yaml"
+        with open(path, "w") as f:
+            f.write("\n".join(text) + "\n")
+
+        def accept():
+            new = dict(s, defaults=own_defaults(s, read(path)))
+            if new["defaults"] != s.get("defaults", {}):
+                apply(new)
+            return new
+        new = in_editor(path, accept, lambda: None)
+    flat = lambda s: {(section, k): v for section, keys in defaults(s).items() for k, v in keys.items()}
+    before, after = flat(s), flat(new)
+    diff = differences(before, after)
+    if not diff:
+        print("nothing changed")
+        return
+    show = lambda c, at: scalar(c[at]) if at in c else "not set"
+    print("changed the defaults for every model")
+    for at in diff:
+        own = at[1] in changes(s).get(at[0], {})
+        print("%s: %s -> %s%s" % (at[1], show(before, at), show(after, at),
+                                  "  (%s keeps its own value)" % os.path.basename(s["active"]) if own else ""))
     say_saved()
 
 
@@ -2083,6 +2157,7 @@ _radiance() {
         config)   [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=($(compgen -W "set unset reset keys" -- "$cur"));;
         chat)     compopt -o filenames; COMPREPLY=($(compgen -f -- "$cur"));;
         run)      COMPREPLY=($(compgen -W "--image --no-think" -- "$cur"));;
+        edit)     COMPREPLY=($(compgen -W "--defaults" -- "$cur"));;
         clear)    COMPREPLY=($(compgen -W "--yes" -- "$cur"));;
         connect)  COMPREPLY=($(compgen -W "@APPS@" -- "$cur"));;
         logs)     COMPREPLY=($(compgen -W "-f --follow --tail" -- "$cur"));;
@@ -2132,8 +2207,9 @@ def parser():
     k.add_argument("items", nargs="+", metavar="KEY")
     c.add_parser("reset", help="drop every changed setting", description="Drop every changed setting.")
     c.add_parser("keys", help="list every setting radiance knows", description="Every setting radiance knows. Leave out the leading -- in config set.")
-    add("edit", cmd_edit, "Open the config in your text editor ($VISUAL, $EDITOR or nano). It is checked when you close it; "
+    q = add("edit", cmd_edit, "Open the config in your text editor ($VISUAL, $EDITOR or nano). It is checked when you close it; "
         "a value radiance refuses changes nothing.")
+    q.add_argument("--defaults", action="store_true", help="change the defaults instead, for every model that has no value of its own")
     add("bench", cmd_bench, "Measure decode and prefill speed of the running server.")
     add("learn", cmd_learn, "Keep the experts your own prompts use in VRAM, then restart.")
     q = add("clear", cmd_clear, "Go through everything that built up and ask before deleting each: settings and counts of models "

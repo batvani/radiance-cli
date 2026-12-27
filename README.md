@@ -49,6 +49,7 @@ If you also have the original `radiance` program installed, the one that comes f
 | `list`, `show [MODEL]`, `use [MODEL]` | Your models. Part of a name is enough. Every file, so every quant, has its own config |
 | `config`, `config set KEY=VALUE`, `unset`, `reset`, `keys` | Settings. Values radiance refuses change nothing |
 | `edit` | Open the config in your text editor (`$EDITOR`, or nano). It is checked when you close it. You can also change the file in `~/.config/radiance/` yourself: the next command checks it and keeps your changes |
+| `edit --defaults` | Change the defaults, for all your models at once. A value you changed for one model stays. Delete a line to get the built-in value back |
 | `bench` | Measure writing and reading speed |
 | `learn` | Keep the experts your own prompts use in VRAM. It only knows the server's last run, so use the model for a while first |
 | `clear [--yes]` | Go through everything that built up and ask before deleting each: files of models that are gone, temporary folders, stopped containers, old images, and the counts of the model in use |

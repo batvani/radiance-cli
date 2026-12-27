@@ -36,7 +36,8 @@ script and the README table.
   `{path: {section: {key: value}}}`, only what was changed. `use` keeps every model's changes and moves `active`.
   Counts and learned placement are in one state folder per model, see `state()`.
 - Never lose a user's settings. When the format of `settings.json` changes, `load()` converts the old one, with a test.
-- `defaults()` works out every setting, `effective()` puts the changes on top, `render()` writes that as YAML.
+- `built_in()` works out every setting, `defaults()` puts the user's own defaults on top (`defaults` in `settings.json`,
+  changed with `edit --defaults`, for all models; keys in `NO_DEFAULT` cannot be there), `effective()` puts the changes on top, `render()` writes that as YAML.
 - `change()` is the only way to change a setting, for `config`, `edit` and edits of the file itself. Rules about
   what may be set go there.
 - Nothing goes live unchecked: `check()` gives radiance a separate `candidate.yaml`, `apply()` saves only if it passes.

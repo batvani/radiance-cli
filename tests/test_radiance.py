@@ -421,7 +421,7 @@ class Settings(Case):
 
 
 class Edit(Case):
-    def edit(self, *seds, keys=b"\x04", code=0):
+    def edit(self, *seds, keys=b"\x04", code=0, args=()):
         """Run `radiance edit` with an editor that applies the next sed script each time it opens."""
         with open(self.dir + "/editor", "w") as f:
             f.write('#!/bin/sh\necho >> "$FAKE_DIR/opened"\ncase $(wc -l < "$FAKE_DIR/opened") in\n' +
@@ -431,7 +431,7 @@ class Edit(Case):
         ours, theirs = pty.openpty()
         os.write(ours, keys)
         try:
-            r = subprocess.run(["radiance", "edit"], env=dict(self.env, VISUAL="", EDITOR="sh %s/editor" % self.dir),
+            r = subprocess.run(["radiance", "edit", *args], env=dict(self.env, VISUAL="", EDITOR="sh %s/editor" % self.dir),
                                stdin=theirs, text=True, capture_output=True, timeout=120)
         finally:
             os.close(ours)
@@ -484,6 +484,45 @@ class Edit(Case):
         out = self.edit("s/\"i8\"/banana/", "s/banana/i6r/", keys=b"\n")
         self.assertIn("refused", out)
         self.assertIn('kv-cache-dtype: "i6r"', self.config())
+
+    def test_defaults_are_for_every_model(self):
+        self.cli("config", "set", "top-k=10")
+        out = self.edit("s/temp: 1.0/temp: 0.7/;s/top-k: 20/top-k: 30/;s/gpu-headroom-mib: 1024/gpu-headroom-mib: 2048/", args=["--defaults"])
+        self.assertIn("temp: 1.0 -> 0.7\n", out)
+        self.assertIn("top-k: 20 -> 30  (qwen4-35b-test.rad keeps its own value)", out)
+        for l in ("temp: 0.7\n", "top-k: 10\n", "gpu-headroom-mib: 2048\n"):
+            self.assertIn(l, self.config())
+        self.assertNotIn("changed: temp", self.cli("config"))
+        self.model("swift-qwen4.rad")
+        self.assertIn("nothing yet for this model", self.cli("use", "swift"))
+        for l in ("temp: 0.7\n", "top-k: 30\n", "gpu-headroom-mib: 2048\n"):
+            self.assertIn(l, self.config())
+        self.cli("config", "set", "temp=0.3")
+        self.assertIn("temp: 0.3 -> 0.7", self.cli("config", "unset", "temp"))
+        self.edit("/temp:/d;/gpu-headroom/d", args=["--defaults"])          # built-in again
+        self.assertIn("temp: 1.0\n", self.config())
+        self.assertEqual(self.settings()["defaults"], {"models": {"top-k": 30}})
+        self.assertNotIn("kept your changes", self.cli("use", "35b-test"))  # its file was not edited by hand
+        for l in ("temp: 1.0\n", "top-k: 10\n", "gpu-headroom-mib: 1024\n"):
+            self.assertIn(l, self.config())
+
+    def test_defaults_left_out_or_new(self):
+        self.edit("s/prefix-cache-mib: .*/prefix-cache-mib: null/;s/temp: 1.0/&\\n    min-p: 0.1/", args=["--defaults"])
+        self.assertNotIn("prefix-cache-mib", self.config())
+        self.assertIn("min-p: 0.1\n", self.config())
+        self.assertIn("nothing changed", self.edit("s/zzz//", args=["--defaults"]))
+        self.edit("/prefix-cache-mib/d;/min-p/d", args=["--defaults"])
+        self.assertIn("prefix-cache-mib: 1536\n", self.config())
+        self.assertNotIn("min-p", self.config())
+
+    def test_refused_defaults_change_nothing(self):
+        self.cli("config")
+        before = self.config(), self.settings()
+        for sed, why in (("s/\"i8\"/banana/", "unknown value banana"), ("s/max-model-len: .*/max-model-len: x/", "whole number"),
+                         ("s/temp: 1.0/temp/", "KEY: VALUE"), ("s/temp: 1.0/host-pool-mib: 9000/", "for each model"),
+                         ("s/temp: 1.0/model: x/", "radiance use")):
+            self.assertIn(why, self.edit(sed, code=1, args=["--defaults"]))
+            self.assertEqual((self.config(), self.settings()), before)
 
     def test_needs_a_terminal(self):
         r = subprocess.run(["radiance", "edit"], env=self.env, stdin=subprocess.DEVNULL, text=True, capture_output=True)
