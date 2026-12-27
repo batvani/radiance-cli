@@ -41,7 +41,6 @@ It never changes another app's files.
 The tool is one Python file, and copying it is the whole install.
 It needs no Python packages, not even for a nicer chat.
 Each command does one clear thing, and messages are short and in plain English.
-A speed setting is kept only after it measured faster on the user's own PC.
 
 ### Scope
 

@@ -3,7 +3,7 @@ import http.server, json, os, re, sys
 
 conf = open(sys.argv[1]).read()
 D = os.environ["FAKE_DIR"]
-DECODE = 100 * (1.2 if "num-speculative-tokens: 7" in conf else 1)       # depth 7 is the one real win for `tune`
+DECODE = 100                    # tok/s
 
 
 class H(http.server.BaseHTTPRequestHandler):
@@ -52,6 +52,8 @@ class H(http.server.BaseHTTPRequestHandler):
         said = ["a\x1b", "[2J\x9b1mb\x1b]52;c;eA==\x07\r\n\tcaf\u00e9"] if "CODES" in last else ["Pa", "ris."]
         for d in ([{"reasoning_content": "hmm" + said[0]}] if think else []) + [{"content": x} for x in said]:
             self.wfile.write(b"data: " + json.dumps({"choices": [{"delta": d}]}).encode() + b"\n\n")
+        if "BREAK" in last:
+            return
         self.wfile.write(b"data: " + json.dumps({"choices": [], "timings": t}).encode() + b"\n\ndata: [DONE]\n\n")
 
 

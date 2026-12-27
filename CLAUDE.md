@@ -11,7 +11,7 @@ change the vision without being told to.
 
 - Minimal. `chat` is a small tool: paste pictures and files, remember the context, delete it on exit.
 - `run` remembers nothing. No command may store conversations or leave files that pile up.
-- Never keep a full copy of the experts in RAM (`copyless-residents` was tried in `tune` and removed on request).
+- Never keep a full copy of the experts in RAM (`copyless-residents` was tried and removed on request).
 - 4-bit models, 128K context, vision tower in VRAM are the defaults.
 - Short, plain English in messages and docs.
 
@@ -34,10 +34,10 @@ script and the README table.
   the YAML directly. The user may: `with_file_changes()` compares it with `written` in the settings and keeps the changes.
 - `settings.json` holds facts (card, image, port, `pool-extra-mib`), `active` (the model's path) and `models`:
   `{path: {section: {key: value}}}`, only what was changed. `use` keeps every model's changes and moves `active`.
-  Counts, learned placement and tuning results are in one state folder per model, see `state()`.
+  Counts and learned placement are in one state folder per model, see `state()`.
 - Never lose a user's settings. When the format of `settings.json` changes, `load()` converts the old one, with a test.
 - `defaults()` works out every setting, `effective()` puts the changes on top, `render()` writes that as YAML.
-- `change()` is the only way to change a setting, for `config`, `edit`, `tune` and edits of the file itself. Rules about
+- `change()` is the only way to change a setting, for `config`, `edit` and edits of the file itself. Rules about
   what may be set go there.
 - Nothing goes live unchecked: `check()` gives radiance a separate `candidate.yaml`, `apply()` saves only if it passes.
 - Errors for the user are `raise Problem(...)`, printed by `main()`. `Refused` is a setting that cannot be used,
@@ -61,13 +61,16 @@ script and the README table.
 ## Facts that cost time to find
 
 - DFlash2 accepts draft depths 1, 3 and 7 only (depth + 1 is a power of two).
-- One speed measurement is noisy: music or a system monitor moved results by about 10%. `tune` therefore measures a
-  winner and the old setting again, one after the other.
-- 8K prefill steps were much slower than 4K on the 6800 XT, so `tune` no longer tries them.
+- One speed measurement is noisy: music or a system monitor moved results by about 10%.
+- `tune` (testing speed settings one by one) was removed on request in 1.9.0. `clear` still finds its old `tune.json`.
+- 8K prefill steps were much slower than 4K on the 6800 XT.
 - Ctrl+V in `chat` is a readline macro that types `@clip@` and triggers completion. It needs GNU readline;
   Python builds that use libedit get a message instead.
 - radiance starts `expert-stats.json` again at each server start, so `learn` only sees the last run. Use another
   `XDG_STATE_HOME` for a try-out on the real card, or the user's counts are lost.
+- Docker creates a missing `-v` folder as root, which locked the user out of `~/.config/radiance`. `box_args()` makes the
+  folders first, and `tests/fakebin/docker` fails on a missing one.
+- A stream without `data: [DONE]` broke off; radiance always sends it.
 - `gfx1030` is needed in the image: the published radiance image has no RDNA2 kernels.
 
 ## Measured

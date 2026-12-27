@@ -49,8 +49,7 @@ If you also have the original `radiance` program installed, the one that comes f
 | `list`, `show [MODEL]`, `use [MODEL]` | Your models. Part of a name is enough. Every file, so every quant, has its own config |
 | `config`, `config set KEY=VALUE`, `unset`, `reset`, `keys` | Settings. Values radiance refuses change nothing |
 | `edit` | Open the config in your text editor (`$EDITOR`, or nano). It is checked when you close it. You can also change the file in `~/.config/radiance/` yourself: the next command checks it and keeps your changes |
-| `bench` | Measure writing and reading speed, and compare it with the last `tune` |
-| `tune` | Try speed settings and keep one only if it is at least 3% faster twice |
+| `bench` | Measure writing and reading speed |
 | `learn` | Keep the experts your own prompts use in VRAM. It only knows the server's last run, so use the model for a while first |
 | `clear [--yes]` | Go through everything that built up and ask before deleting each: files of models that are gone, temporary folders, stopped containers, old images, and the counts of the model in use |
 | `doctor` | Look for BIOS, driver and memory problems, such as Resizable BAR, the RAM's XMP profile and the PCIe slot |
@@ -78,7 +77,7 @@ temporary folder that is removed at once.) After `run` and `chat` it asks the se
 | Kept on disk | Content |
 |---|---|
 | `~/.config/radiance/` | Settings and the generated config |
-| `~/.local/state/radiance/` | For each model, how often each expert was used and the last tuning result. Numbers only |
+| `~/.local/state/radiance/` | For each model, how often each expert was used. Numbers only |
 | Docker's log | Times and token counts, at most 20 MB, removed by `radiance stop` |
 
 ## Security
@@ -103,7 +102,7 @@ temporary folder that is removed at once.) After `run` and `chat` it asks the se
 | Does not start, mentions the pool | `radiance start` already retries with more RAM. If it still fails: `radiance config set max-num-seqs=1` |
 | The desktop runs short of RAM | A smaller model file, or `radiance config set prefix-cache-mib=0` |
 | Slower after opening a game or browser | They use VRAM. Close them, then `radiance restart` |
-| Undo all tuning | `radiance config reset`, then `radiance restart` |
+| Undo all changed settings | `radiance config reset`, then `radiance restart` |
 | Ctrl+V does not paste in `chat` | Your Python lacks GNU readline. Use `/file`, or run it with `/usr/bin/python3` |
 
 ## Tests

@@ -218,6 +218,24 @@ class Models(Case):
         self.cli("use", "swift")
         self.assertIn("temp: 0.3", self.config())
 
+    def test_use_as_the_very_first_command(self):
+        self.assertIn("config", self.cli("use", "35b-test"))      # the folders must exist before Docker sees them
+
+    def test_a_model_that_is_gone_is_named(self):
+        self.cli("config")
+        os.remove(self.models + "/qwen4-35b-test.rad")
+        self.assertIn("the model file is gone", self.cli("start", code=1))
+
+    def test_damaged_settings_are_explained(self):
+        self.cli("config")
+        path = self.path(".config/radiance/settings.json")
+        with open(path) as f:
+            s = json.load(f)
+        del s["info"]
+        with open(path, "w") as f:
+            json.dump(s, f)
+        self.assertIn("is damaged", self.cli("status", code=1))
+
     def test_every_quant_has_a_config_file_of_its_own(self):
         self.cli("config", "set", "temp=0.7")
         first = self.config_file()
@@ -473,15 +491,14 @@ class Edit(Case):
 
 
 class Speed(Case):
-    def test_tune_keeps_only_the_winner(self):
+    def test_bench(self):
+        self.assertIn("not running", self.cli("bench", code=1))
         self.cli("start")
-        out = self.cli("tune")
-        self.assertIn("num-speculative-tokens=7", out)
-        self.assertIn("5 tests, and two more", out)
-        self.assertNotIn("draft-suffix", self.config())
-        out = self.cli("bench")
-        self.assertIn("last tune, 2", out)
-        self.assertIn("now 0% faster at writing", out)            # compared with the winner, not with the first test
+        self.assertIn("this server: writing 100.0 tok/s, reading 2000 tok/s, 60% of drafts accepted", self.cli("bench"))
+
+    def test_a_setting_can_be_left_out(self):
+        self.cli("config", "set", "prefix-cache-mib=null")
+        self.assertIn("reserved by the server", self.cli("start"))
 
     def test_learn_and_clear(self):
         self.cli("start")
@@ -533,7 +550,7 @@ class Clear(Terminal):
             if "ccc" not in name:
                 os.utime(tmp + name, (1, 1))
             (gone if "aaa" in name else stay).append(tmp + name)
-        for f in (state + "expert-profile.json.old", self.path(".config/radiance/settings.json.tmp")):
+        for f in (state + "expert-profile.json.old", stay[0] + "/tune.json", self.path(".config/radiance/settings.json.tmp")):
             open(f, "w").close()
             gone.append(f)
         self.env.update(TMPDIR=self.dir + "/tmp", FAKE_MODE="litter")
@@ -555,10 +572,24 @@ class Clear(Terminal):
         self.assertNotIn("gone", self.config() + self.cli("clear"))
         self.assertEqual(self.requests(), [])
 
+    def test_yes_keeps_settings_of_a_drive_that_is_away(self):
+        drive = self.dir + "/drive"
+        os.makedirs(drive)
+        with open(drive + "/usb-qwen4.rad", "wb") as f:
+            f.write(b"\0" * 1024)
+        self.cli("use", drive + "/usb-qwen4.rad")
+        self.cli("config", "set", "temp=0.3")
+        self.cli("use", "35b-test")
+        os.rename(drive, drive + "-away")
+        self.assertIn("kept", self.cli("clear", "--yes"))
+        os.rename(drive + "-away", drive)
+        self.cli("use", drive + "/usb-qwen4.rad")
+        self.assertIn("temp: 0.3", self.config())
+
     def test_asks_about_each(self):
         gone, stay = self.litter()
         self.tty("clear", keys=b"n\ny\n" + b"n\n" * 20)
-        self.assertEqual([os.path.exists(p) for p in gone], [True, True, False, True])
+        self.assertEqual([os.path.exists(p) for p in gone], [True, True, False, True, True])
         self.assertEqual(self.removed(), [])
 
     def test_nothing_to_clear(self):
@@ -619,6 +650,13 @@ class Asking(Case):
         said = self.requests()[-1]["messages"][1]                # the server gets its own words back, unchanged
         self.assertIn("\x1b[2J", said["content"])
         self.assertIn("\x1b", said["reasoning_content"])
+
+    def test_an_answer_that_breaks_off_is_said(self):
+        self.cli("start")
+        self.assertIn("the answer broke off", self.cli("run", "BREAK", code=1))
+        out = self.chat([(b"BREAK\n", b"\n>>> "), (b"two\n", b"\n>>> "), (b"\x04", b"")])
+        self.assertIn(b"the answer broke off", out)
+        self.assertEqual(len(self.requests()[-1]["messages"]), 1)         # the chat goes on without that message
 
     def test_server_refusal_is_shown(self):
         self.cli("start")

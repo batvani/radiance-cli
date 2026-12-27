@@ -36,6 +36,10 @@ with open(D + "/calls.log", "a") as f:
 if "down" in MODE:
     fail("Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?")
 
+for i, x in enumerate(a):                                              # the real one creates a missing folder as root
+    if x == "-v" and not os.path.exists(a[i + 1].split(":")[0]):
+        fail("made as root: " + a[i + 1])
+
 if a[0] == "ps":
     if "litter" in MODE:
         print("c0\told_box\tradiance:old\texited\nc1\tbusy\tradiance:old\trunning\nc2\tother\tpostgres:17\texited")

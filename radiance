@@ -25,13 +25,12 @@ Settings
   config              print the current config, your changes first
   config set K=V ...  change settings; bad values are refused
   config unset K ...  go back to the default for a setting
-  config reset        drop every changed setting, including what tune found
+  config reset        drop every changed setting
   config keys         every setting radiance knows
   edit                open the config in your text editor; it is checked when you close it
 
 Speed and problems
   bench               measure decode and prefill speed
-  tune                test speed settings on this card and keep the winners
   learn               keep the experts your own prompts use in VRAM
   clear               find leftovers of this tool and delete them, one question each
   doctor              look for BIOS, driver and memory problems
@@ -41,17 +40,17 @@ The original syntax works too, and runs inside Docker:
 
 Options: -h, --help (also after any command)   -V, --version
 """
-import argparse, base64, copy, datetime, difflib, glob, hashlib, html, json, os, re, shlex, shutil, signal, socket, subprocess, sys, tempfile, time, types
+import argparse, base64, copy, datetime, difflib, glob, hashlib, html, http.client, json, os, re, shlex, shutil, signal, socket, subprocess, sys, tempfile, time, types
 import urllib.error, urllib.parse, urllib.request, uuid, zipfile
 
-VERSION = "1.8.0"
+VERSION = "1.9.0"
 HOME = os.path.expanduser("~")
 CONF_HOME = os.environ.get("XDG_CONFIG_HOME", HOME + "/.config")
 STATE_HOME = os.environ.get("XDG_STATE_HOME", HOME + "/.local/state")
 CONF, STATE = CONF_HOME + "/radiance", STATE_HOME + "/radiance"
 SETTINGS = CONF + "/settings.json"
 CANDIDATE = CONF + "/candidate.yaml"   # settings being checked
-STATS, PROFILE, TUNED = "expert-stats.json", "expert-profile.json", "tune.json"       # in each model's state folder
+STATS, PROFILE = "expert-stats.json", "expert-profile.json"       # in each model's state folder
 BOX = "radiance"                    # the container's name
 MODEL_ID = "qwen4"
 MODEL_DIRS = (HOME + "/Models", HOME + "/models")
@@ -120,6 +119,8 @@ def saved():
     try:
         s = json.loads(text)
         s["models"][s["active"]]
+        for key in ("image", "port", "kernels", "info", "vram", "held", "unsupported", "pool-extra-mib", "written"):
+            s[key]
         return s
     except (ValueError, KeyError, TypeError):
         raise Problem("%s is damaged or from an older version. Delete it to set up again; the config file of each model stays" % SETTINGS) from None
@@ -253,6 +254,8 @@ def gid(name):
 
 def box_args(model):
     """The options every container needs: the card, the model's folder, the config and the state."""
+    for d in (CONF, STATE):          # Docker would create a missing folder as root
+        os.makedirs(d, exist_ok=True)
     return ["--init", "--network", "host", "--device", "/dev/kfd", "--device", "/dev/dri",
             "--group-add", gid("render"), "--group-add", gid("video"),
             "--ulimit", "memlock=-1:-1", "--security-opt", "seccomp=unconfined",
@@ -261,6 +264,8 @@ def box_args(model):
 
 def tool(image, model, program, *args):
     """Run one of the image's programs once."""
+    if not os.path.isfile(model):
+        raise Problem("the model file is gone: %s\nIs its drive connected? To use another one: radiance use MODEL" % model)
     return docker("run", "--rm", *box_args(model), "--entrypoint", program, image, *args)
 
 
@@ -361,7 +366,7 @@ def defaults(s):
 
 
 def changes(s):
-    """{section: {key: value}} the user or `tune` changed for the active model."""
+    """{section: {key: value}} the user changed for the active model."""
     return s["models"][s["active"]]
 
 
@@ -381,7 +386,7 @@ def effective(s):
 def pinned(s):
     """About how much RAM the server reserves while it runs."""
     m = effective(s)["models"]
-    return (m["host-pool-mib"] + m["prefix-cache-mib"] + m.get("vision-cache-mib", 0)) * MIB + s["info"]["embed"] + GIB
+    return sum(m.get(k, 0) for k in ("host-pool-mib", "prefix-cache-mib", "vision-cache-mib")) * MIB + s["info"]["embed"] + GIB
 
 
 def changed(s, path=None):
@@ -458,7 +463,6 @@ def render(s):
 def check(s):
     """What radiance has against the settings `s`, or None. The live config is not touched."""
     os.makedirs(CONF, exist_ok=True)
-    os.makedirs(STATE, exist_ok=True)
     try:
         with open(CANDIDATE, "w") as f:
             f.write(render(s))
@@ -581,8 +585,6 @@ def setup(model, image=None, old=None, info=None):
     old = old or {"models": {}, "port": free_port(PORT)}
     s = {"image": image or pick_image(), "active": model, "port": old["port"], "unsupported": [], "pool-extra-mib": 0,
          "models": {model: {}, **old["models"]}, "written": old.get("written", {})}
-    os.makedirs(CONF, exist_ok=True)
-    os.makedirs(STATE, exist_ok=True)
     r = docker("image", "inspect", "-f", '{{.Created}} {{index .Config.Labels "org.opencontainers.image.revision"}}', s["image"])
     if r.returncode:
         raise Problem("no Docker image called %s; see: docker images radiance" % s["image"])
@@ -755,7 +757,7 @@ def since(stamp):
 POOL_HINT = re.compile(r"host-pool-mib|do not fit|does not fit|pinned host pool|insufficient", re.I)
 
 
-def start(s, quiet=False, timeout=900):
+def start(s, timeout=900):
     """Check and save `s`, start the server with it and wait until it answers."""
     def failed(why):
         return (PoolTooSmall if POOL_HINT.search(why) else Problem)(why)
@@ -782,15 +784,13 @@ def start(s, quiet=False, timeout=900):
     t0 = time.time()
     while time.time() - t0 < timeout:
         if healthy(s):
-            if not quiet:
-                progress()
-                print("ready in %.0f s" % (time.time() - t0))
+            progress()
+            print("ready in %.0f s" % (time.time() - t0))
             return
         st = box("{{.State.Status}} {{.RestartCount}}").split()
         if not st or st[0] in ("exited", "dead") or st[-1] not in ("0", "value>"):
             raise broke("it stopped while loading")
-        if not quiet:
-            progress("loading... %.0f s   VRAM %.1f of %s" % (time.time() - t0, vram_used() / GIB, gib(s["vram"])))
+        progress("loading... %.0f s   VRAM %.1f of %s" % (time.time() - t0, vram_used() / GIB, gib(s["vram"])))
         time.sleep(1)
     raise broke("no answer after %d s" % timeout)
 
@@ -992,9 +992,15 @@ def post(s, messages, **extra):
         raise Problem("cannot reach the server (%s)" % e)
 
 
-def ask_once(s, content, **extra):
-    with post(s, [{"role": "user", "content": content}], **extra) as r:
-        return json.load(r)
+def timings_of(s, content, **extra):
+    """Ask one question and return only how long the server took."""
+    try:
+        with post(s, [{"role": "user", "content": content}], **extra) as r:
+            return json.load(r)["timings"]
+    except (KeyError, TypeError, ValueError):
+        raise Problem("the server on port %d does not say how fast it is, so it is not radiance" % s["port"]) from None
+    except (OSError, http.client.HTTPException) as e:
+        raise Problem("the connection broke (%s)" % e) from None
 
 
 # Without these characters a model cannot recolour the terminal, move the cursor or write to the clipboard.
@@ -1004,12 +1010,13 @@ CONTROL = {c: None for c in (*range(32), *range(127, 160)) if chr(c) not in "\n\
 def stream(s, messages, think, show_thinking):
     """Print the answer as it arrives, without control characters. Returns (answer, thinking, timings) as sent."""
     dim, off = ("\033[2m", "\033[0m") if sys.stdout.isatty() else ("", "")
-    out, thought, timings, dimmed = [], [], {}, False
+    out, thought, timings, dimmed, whole = [], [], {}, False, False
     extra = {} if think else NO_THINK
     try:
         with post(s, messages, stream=True, stream_options={"include_usage": True}, **extra) as r:
             for raw in r:
                 raw = raw.decode("utf-8", "replace").strip()
+                whole = whole or raw == "data: [DONE]"
                 if not raw.startswith("data:") or raw == "data: [DONE]":
                     continue
                 d = json.loads(raw[5:])
@@ -1032,9 +1039,11 @@ def stream(s, messages, think, show_thinking):
                             dimmed = False
                         out.append(delta["content"])
                         print(delta["content"].translate(CONTROL), end="", flush=True)
+        if not whole:
+            raise Problem("the answer broke off. Did the server stop? See: radiance status")
     except BrokenPipeError:
         raise
-    except OSError as e:
+    except (OSError, http.client.HTTPException) as e:
         raise Problem("the connection broke (%s)" % e)
     finally:
         if dimmed:
@@ -1480,15 +1489,15 @@ def filler(tokens):
     return "Notes %s: %s.\n\nReply with the single word OK." % (uuid.uuid4(), " ".join(out))
 
 
-def measure(s, reps=2, long_tokens=16000, say="measuring"):
+def measure(s, reps=2, long_tokens=16000):
     """(decode tok/s, prefill tok/s, draft acceptance), after an unmeasured warm-up round."""
     steps, done = (reps + 1) * len(PROMPTS) + 3, 0
     toks = ms = drafted = accepted = 0
     for rep in range(reps + 1):
         for i, p in enumerate(PROMPTS):
             done += 1
-            progress("%s, %s, step %d of %d" % (say, "writing" if rep else "warming up", done, steps))
-            t = ask_once(s, p, max_tokens=384, seed=100 * rep + i)["timings"]
+            progress("measuring, %s, step %d of %d" % ("writing" if rep else "warming up", done, steps))
+            t = timings_of(s, p, max_tokens=384, seed=100 * rep + i)
             if rep:
                 toks += max(t["predicted_n"] - 1, 0)
                 ms += t["predicted_ms"]
@@ -1497,8 +1506,8 @@ def measure(s, reps=2, long_tokens=16000, say="measuring"):
     pt = pm = 0
     for rep in range(3):
         done += 1
-        progress("%s, reading, step %d of %d" % (say, done, steps))
-        t = ask_once(s, filler(long_tokens), max_tokens=4, chat_template_kwargs={"enable_thinking": False})["timings"]
+        progress("measuring, reading, step %d of %d" % (done, steps))
+        t = timings_of(s, filler(long_tokens), max_tokens=4, chat_template_kwargs={"enable_thinking": False})
         if rep and t["prompt_ms"]:
             pt += t["prompt_n"]
             pm += t["prompt_ms"]
@@ -1506,120 +1515,15 @@ def measure(s, reps=2, long_tokens=16000, say="measuring"):
     return toks * 1000 / ms, pt * 1000 / pm if pm else 0.0, accepted / drafted if drafted else 0.0
 
 
-def line(name, m):
-    print("%-30s decode %6.1f tok/s   prefill %6.0f tok/s   drafts accepted %3.0f%%"
-          % (name, m[0], m[1], 100 * m[2]), flush=True)
-
-
-def last_tune(s):
-    """(decode, prefill, date) of the settings the last `tune` ended with, or None."""
-    try:
-        log = json.loads(read(state(s, TUNED)))
-        kept = [x for x in log if x.get("kept")]
-        if not kept and not any("kept" in x or x["name"].startswith("  again") for x in log):
-            kept = log[:1]           # from before 1.8.0, and nothing won: the first test is what stayed
-        return kept[0]["decode"], kept[0]["prefill"], time.strftime("%Y-%m-%d", time.localtime(os.path.getmtime(state(s, TUNED))))
-    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError):
-        return None
-
-
 def cmd_bench(a):
     s = load()
     if not healthy(s):
         raise Problem("the server is not running. Start it: radiance start")
-    print("measuring, this takes a few minutes")
-    ours, m = is_active(), measure(s)
-    line("this server" if ours else "the other server on this port", m)
-    last = last_tune(s) if ours else None
-    if last and all(last[:2]):
-        compare = lambda new, old: "%.0f%% %s" % (abs(100 * new / old - 100), "faster" if new >= old else "slower")
-        print("%-30s decode %6.1f tok/s   prefill %6.0f tok/s" % ("last tune, " + last[2], last[0], last[1]))
-        print("now %s at writing and %s at reading. One measurement can be off by about 10%%"
-              % (compare(m[0], last[0]), compare(m[1], last[1])))
-
-
-def tune_groups(s):
-    """[[(name, {setting: value})]]; a winner is kept before the next group runs."""
-    depths = {"dflash2": (1, 3, 7), "mtp": (1, 2, 3, 4), "none": ()}[s["info"]["drafter"]]   # DFlash2: depth+1 must be a power of 2
-    if not depths:
-        return []
-    return [[("draft depth %d" % d, {"num-speculative-tokens": d}) for d in depths],
-            [("coupled drafts", {"draft-coupling": "on", "draft-verify": "traversal"})],
-            [("suffix drafts", {"draft-suffix": "on"})]]
-
-
-def better(new, old):
-    """At least 3% faster at writing, without losing 3% at reading."""
-    return new[0] >= 1.03 * old[0] and new[1] >= .97 * old[1]
-
-
-def cmd_tune(a):
-    s = load()
-    print("Each test restarts the server. Leave the PC alone meanwhile: music, monitors and browsers change the numbers.")
-    print("A change is kept only when it is at least 3% faster twice in a row.\n")
-    log, began, done = [], time.time(), 0
-    is_new = lambda t, wanted: any(effective(t)["models"].get(k) != v for k, v in wanted.items())
-    tests = 1 + sum(is_new(s, wanted) for group in tune_groups(s) for _, wanted in group)
-    print("%d tests, and two more each time one looks faster" % tests, flush=True)
-
-    def trial(t, name):
-        nonlocal done
-        left = ", about %s left" % ago((time.time() - began) / done * (tests - done)) if done else ""
-        done += 1
-        say = "test %d of %d%s: %s" % (done, tests, left, name.strip())
-        progress(say + ", starting")
-        try:
-            start(t, quiet=True)
-        except Problem as e:
-            progress()
-            print("%-30s does not start: %s" % (name, reason(e)[:110]))
-            return None
-        m = measure(t, say=say)
-        line(name, m)
-        log.append({"name": name, "decode": m[0], "prefill": m[1]})
-        return m
-
-    good, failed, best = s, None, None
-    try:
-        best = trial(good, "now")
-        if not best:
-            raise Problem("the current settings do not start")
-        for group in tune_groups(s):
-            win = None
-            for name, wanted in group:
-                if not is_new(good, wanted):
-                    continue                         # already set
-                t = change(good, {("models", k): v for k, v in wanted.items()})
-                m = trial(t, name)
-                if m and better(m, best) and (win is None or m[0] > win[1][0]):
-                    win = (name, m, t)
-            if win:                                  # measure both once more, one right after the other
-                tests += 2
-                old, new = trial(good, "  again: without it"), trial(win[2], "  again: " + win[0])
-                if old and new and better(new, old):
-                    print("  -> keeping " + win[0])
-                    best, good = new, win[2]
-                else:
-                    print("  -> not kept, it was chance")
-                    best = old or best
-    finally:
-        progress()
-        save(good)
-        for x in log:                                # for `bench`
-            x["kept"] = bool(best) and (x["decode"], x["prefill"]) == best[:2]
-        with open(state(s, TUNED), "w") as f:
-            json.dump(log, f, indent=2)
-        try:
-            start(good, quiet=True)
-        except Problem as e:
-            failed = e
-    before, after = changes(s).get("models", {}), changes(good).get("models", {})
-    if after == before:
-        print("\nnothing changed: your settings were already the fastest")
-    else:
-        print("\nchanged: " + ", ".join("%s=%s" % kv for kv in after.items() if before.get(kv[0]) != kv[1]))
-    if failed:
-        raise Problem("the final restart failed.\n\n%s" % explain(failed))
+    print("measuring, this takes a minute or two")
+    decode, prefill, accepted = measure(s)
+    print("%s: writing %.1f tok/s, reading %.0f tok/s, %.0f%% of drafts accepted"
+          % ("this server" if is_active() else "the other server on this port", decode, prefill, 100 * accepted))
+    print("One measurement can be off by about 10%")
 
 
 def cmd_learn(a):
@@ -1657,8 +1561,11 @@ def size(path):
     return gib(n) if n >= GIB else "%.1f MiB" % (n / MIB) if n >= MIB else "%d KiB" % -(-n // 1024)
 
 
+AWAY = "; is its drive connected?"
+
+
 def leftovers(s):
-    """[(what it is, how to delete it)] for every place where files of this tool can build up."""
+    """[(what it is, how to delete it)] for every place where files of this tool can build up. AWAY marks what may still be in use."""
     out = []
 
     def file(path, what):
@@ -1686,13 +1593,15 @@ def leftovers(s):
 
     for path in s["models"]:
         if path != s["active"] and not os.path.exists(path):
-            away = "" if os.path.isdir(os.path.dirname(path)) else "; is its drive connected?"
+            away = "" if os.path.isdir(os.path.dirname(path)) else AWAY
             out.append(("settings and counts of a model that is gone: %s%s" % (path.replace(HOME, "~"), away),
                         lambda path=path: forget_model(path)))
     known = {state_name(p) for p in s["models"]}
     for path in sorted(glob.glob(STATE + "/*")):
         if os.path.basename(path) not in known:
             file(path, "counts no model uses")
+        elif os.path.exists(path + "/tune.json"):
+            file(path + "/tune.json", "results of `tune`, which versions before 1.9.0 had")
     for path in [*sorted(glob.glob(glob.escape(CONF) + "/*.tmp")), CANDIDATE]:
         if os.path.exists(path):
             file(path, "half-written file")
@@ -1718,14 +1627,14 @@ def cmd_clear(a):
     """Go through everything that built up, one question each. Settings and models in use stay."""
     s = load()
     can_ask, found = a.yes or sys.stdin.isatty(), leftovers(s)
-    learned = [f for f in (state(s, STATS), state(s, PROFILE), state(s, TUNED)) if os.path.exists(f)]
+    learned = [f for f in (state(s, STATS), state(s, PROFILE)) if os.path.exists(f)]
 
     def forget_learned():
         was_up = is_active()
         if was_up:
             print("stopping the server, it keeps its own copy of the counts")
             stop()                  # it writes the counts once more, so delete after this
-        for f in (STATS, PROFILE, TUNED):
+        for f in (STATS, PROFILE):
             if os.path.exists(state(s, f)):
                 os.remove(state(s, f))
         save(s)                     # the config no longer names a learned placement
@@ -1733,11 +1642,13 @@ def cmd_clear(a):
             bring_up(s)
 
     if learned:
-        found.append(("in use, not a leftover: what counting, learn and tune recorded about %s" % os.path.basename(s["active"]), forget_learned))
+        found.append(("in use, not a leftover: what counting and learn recorded about %s" % os.path.basename(s["active"]), forget_learned))
     failed = False
     for what, delete in found:
         print(what)
-        if a.yes or can_ask and ask("  delete it?"):
+        if a.yes and what.endswith(AWAY):
+            print("  kept. To delete it, run radiance clear without --yes")
+        elif a.yes or can_ask and ask("  delete it?"):
             try:
                 delete()
                 print("  deleted")
@@ -1747,7 +1658,7 @@ def cmd_clear(a):
     if not found:
         print("nothing to clear")
     elif not can_ask:
-        print("\nnothing was deleted. Run it in a terminal to choose, or add --yes to delete all of these")
+        print("\nnothing was deleted. Run it in a terminal to choose, or add --yes to delete these")
     sys.exit(1 if failed else 0)
 
 
@@ -2136,9 +2047,8 @@ def passthrough(argv):
     """radiance --config FILE ...: the image's own program, with the real path of the file."""
     s = saved()
     image = s["image"] if s else pick_image()
-    model = s["active"] if s else next(iter(models()), CONF + "/none")       # only its folder counts here
-    os.makedirs(CONF, exist_ok=True)
-    os.makedirs(STATE, exist_ok=True)
+    # only its folder counts here
+    model = next((m for m in ([s["active"]] if s else []) + models() if os.path.isfile(m)), CONF + "/none")
     out, mounts, take = [], [], False
     for x in argv:
         key, sep, val = x.partition("=")
@@ -2220,17 +2130,16 @@ def parser():
     k.add_argument("items", nargs="+", metavar="KEY=VALUE")
     k = c.add_parser("unset", help="go back to the default for a KEY", description="Go back to the default for a setting.")
     k.add_argument("items", nargs="+", metavar="KEY")
-    c.add_parser("reset", help="drop every changed setting", description="Drop every changed setting, including what tune found.")
+    c.add_parser("reset", help="drop every changed setting", description="Drop every changed setting.")
     c.add_parser("keys", help="list every setting radiance knows", description="Every setting radiance knows. Leave out the leading -- in config set.")
     add("edit", cmd_edit, "Open the config in your text editor ($VISUAL, $EDITOR or nano). It is checked when you close it; "
         "a value radiance refuses changes nothing.")
     add("bench", cmd_bench, "Measure decode and prefill speed of the running server.")
-    add("tune", cmd_tune, "Test speed settings on this card and keep the winners. Restarts the server many times.")
     add("learn", cmd_learn, "Keep the experts your own prompts use in VRAM, then restart.")
     q = add("clear", cmd_clear, "Go through everything that built up and ask before deleting each: settings and counts of models "
             "that are gone, temporary folders, stopped containers, old radiance images, and what was recorded about "
             "the active model. Your settings and model files stay.")
-    q.add_argument("-y", "--yes", action="store_true", help="delete all of it without asking")
+    q.add_argument("-y", "--yes", action="store_true", help="delete all of it without asking, except the settings of a model whose folder is missing")
     q = add("connect", cmd_connect, "Print the settings another app needs to use the local server, for you to paste. Writes nothing.")
     q.add_argument("app", nargs="?", choices=list(APPS), metavar="APP", help=", ".join(APPS) + " (default: list them)")
     add("doctor", cmd_doctor, "Look for BIOS, driver and memory problems.")
