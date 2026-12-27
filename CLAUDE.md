@@ -71,6 +71,8 @@ script and the README table.
   `XDG_STATE_HOME` for a try-out on the real card, or the user's counts are lost.
 - Docker creates a missing `-v` folder as root, which locked the user out of `~/.config/radiance`. `box_args()` makes the
   folders first, and `tests/fakebin/docker` fails on a missing one.
+- The 2.13.0 image runs as user 65532, older ones as root. That user cannot write the state folder, so `box_args()` sets
+  `--user 0:0`, and `tests/fakebin/docker` fails without it.
 - A stream without `data: [DONE]` broke off; radiance always sends it.
 - `gfx1030` is needed in the image: the published radiance image has no RDNA2 kernels.
 

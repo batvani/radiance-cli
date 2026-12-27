@@ -44,7 +44,7 @@ Options: -h, --help (also after any command)   -V, --version
 import argparse, base64, copy, datetime, difflib, glob, hashlib, html, http.client, json, os, re, shlex, shutil, signal, socket, subprocess, sys, tempfile, time, types
 import urllib.error, urllib.parse, urllib.request, uuid, zipfile
 
-VERSION = "1.10.0"
+VERSION = "1.10.1"
 HOME = os.path.expanduser("~")
 CONF_HOME = os.environ.get("XDG_CONFIG_HOME", HOME + "/.config")
 STATE_HOME = os.environ.get("XDG_STATE_HOME", HOME + "/.local/state")
@@ -257,7 +257,8 @@ def box_args(model):
     """The options every container needs: the card, the model's folder, the config and the state."""
     for d in (CONF, STATE):          # Docker would create a missing folder as root
         os.makedirs(d, exist_ok=True)
-    return ["--init", "--network", "host", "--device", "/dev/kfd", "--device", "/dev/dri",
+    # root, as in older images: from 2.13.0 on the image has a user of its own, who cannot write to the state folder
+    return ["--init", "--user", "0:0", "--network", "host", "--device", "/dev/kfd", "--device", "/dev/dri",
             "--group-add", gid("render"), "--group-add", gid("video"),
             "--ulimit", "memlock=-1:-1", "--security-opt", "seccomp=unconfined",
             "-v", os.path.dirname(model) + ":/models:ro,z", "-v", CONF + ":/config:ro,z", "-v", STATE + ":/state:z"]
