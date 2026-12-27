@@ -28,7 +28,7 @@ Settings
   config reset        drop every changed setting
   config keys         every setting radiance knows
   edit                open the config in your text editor; it is checked when you close it
-  edit --defaults     change the defaults, for every model that has no value of its own
+  edit --default      change the defaults, for every model that has no value of its own
 
 Speed and problems
   bench               measure decode and prefill speed
@@ -591,7 +591,7 @@ def leave_out_newer(s):
             break
     else:
         raise Problem("radiance rejects the config:\n" + err +
-                      ("\nYour own defaults may not fit this model: radiance edit --defaults" if s.get("defaults") else ""))
+                      ("\nYour own defaults may not fit this model: radiance edit --default" if s.get("defaults") else ""))
     for key in list(left_out):       # keep every one it does know
         fewer = [k for k in left_out if k != key]
         if not check(dict(s, unsupported=fewer)):
@@ -1963,7 +1963,7 @@ def cmd_edit(a):
     if not sys.stdin.isatty():
         raise Problem("edit needs a terminal. For scripts: radiance config set KEY=VALUE", 2)
     s = load()
-    if a.defaults:
+    if a.default:
         return edit_defaults(s)
 
     def accept():
@@ -2157,7 +2157,7 @@ _radiance() {
         config)   [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=($(compgen -W "set unset reset keys" -- "$cur"));;
         chat)     compopt -o filenames; COMPREPLY=($(compgen -f -- "$cur"));;
         run)      COMPREPLY=($(compgen -W "--image --no-think" -- "$cur"));;
-        edit)     COMPREPLY=($(compgen -W "--defaults" -- "$cur"));;
+        edit)     COMPREPLY=($(compgen -W "--default" -- "$cur"));;
         clear)    COMPREPLY=($(compgen -W "--yes" -- "$cur"));;
         connect)  COMPREPLY=($(compgen -W "@APPS@" -- "$cur"));;
         logs)     COMPREPLY=($(compgen -W "-f --follow --tail" -- "$cur"));;
@@ -2209,7 +2209,7 @@ def parser():
     c.add_parser("keys", help="list every setting radiance knows", description="Every setting radiance knows. Leave out the leading -- in config set.")
     q = add("edit", cmd_edit, "Open the config in your text editor ($VISUAL, $EDITOR or nano). It is checked when you close it; "
         "a value radiance refuses changes nothing.")
-    q.add_argument("--defaults", action="store_true", help="change the defaults instead, for every model that has no value of its own")
+    q.add_argument("--default", action="store_true", help="change the defaults instead, for every model that has no value of its own")
     add("bench", cmd_bench, "Measure decode and prefill speed of the running server.")
     add("learn", cmd_learn, "Keep the experts your own prompts use in VRAM, then restart.")
     q = add("clear", cmd_clear, "Go through everything that built up and ask before deleting each: settings and counts of models "

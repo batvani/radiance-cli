@@ -487,7 +487,7 @@ class Edit(Case):
 
     def test_defaults_are_for_every_model(self):
         self.cli("config", "set", "top-k=10")
-        out = self.edit("s/temp: 1.0/temp: 0.7/;s/top-k: 20/top-k: 30/;s/gpu-headroom-mib: 1024/gpu-headroom-mib: 2048/", args=["--defaults"])
+        out = self.edit("s/temp: 1.0/temp: 0.7/;s/top-k: 20/top-k: 30/;s/gpu-headroom-mib: 1024/gpu-headroom-mib: 2048/", args=["--default"])
         self.assertIn("temp: 1.0 -> 0.7\n", out)
         self.assertIn("top-k: 20 -> 30  (qwen4-35b-test.rad keeps its own value)", out)
         for l in ("temp: 0.7\n", "top-k: 10\n", "gpu-headroom-mib: 2048\n"):
@@ -499,7 +499,7 @@ class Edit(Case):
             self.assertIn(l, self.config())
         self.cli("config", "set", "temp=0.3")
         self.assertIn("temp: 0.3 -> 0.7", self.cli("config", "unset", "temp"))
-        self.edit("/temp:/d;/gpu-headroom/d", args=["--defaults"])          # built-in again
+        self.edit("/temp:/d;/gpu-headroom/d", args=["--default"])          # built-in again
         self.assertIn("temp: 1.0\n", self.config())
         self.assertEqual(self.settings()["defaults"], {"models": {"top-k": 30}})
         self.assertNotIn("kept your changes", self.cli("use", "35b-test"))  # its file was not edited by hand
@@ -507,11 +507,11 @@ class Edit(Case):
             self.assertIn(l, self.config())
 
     def test_defaults_left_out_or_new(self):
-        self.edit("s/prefix-cache-mib: .*/prefix-cache-mib: null/;s/temp: 1.0/&\\n    min-p: 0.1/", args=["--defaults"])
+        self.edit("s/prefix-cache-mib: .*/prefix-cache-mib: null/;s/temp: 1.0/&\\n    min-p: 0.1/", args=["--default"])
         self.assertNotIn("prefix-cache-mib", self.config())
         self.assertIn("min-p: 0.1\n", self.config())
-        self.assertIn("nothing changed", self.edit("s/zzz//", args=["--defaults"]))
-        self.edit("/prefix-cache-mib/d;/min-p/d", args=["--defaults"])
+        self.assertIn("nothing changed", self.edit("s/zzz//", args=["--default"]))
+        self.edit("/prefix-cache-mib/d;/min-p/d", args=["--default"])
         self.assertIn("prefix-cache-mib: 1536\n", self.config())
         self.assertNotIn("min-p", self.config())
 
@@ -521,7 +521,7 @@ class Edit(Case):
         for sed, why in (("s/\"i8\"/banana/", "unknown value banana"), ("s/max-model-len: .*/max-model-len: x/", "whole number"),
                          ("s/temp: 1.0/temp/", "KEY: VALUE"), ("s/temp: 1.0/host-pool-mib: 9000/", "for each model"),
                          ("s/temp: 1.0/model: x/", "radiance use")):
-            self.assertIn(why, self.edit(sed, code=1, args=["--defaults"]))
+            self.assertIn(why, self.edit(sed, code=1, args=["--default"]))
             self.assertEqual((self.config(), self.settings()), before)
 
     def test_needs_a_terminal(self):
