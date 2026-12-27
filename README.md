@@ -51,7 +51,7 @@ If you also have the original `radiance` program installed, the one that comes f
 | `edit` | Open the config in your text editor (`$EDITOR`, or nano). It is checked when you close it. You can also change the file in `~/.config/radiance/` yourself: the next command checks it and keeps your changes |
 | `edit --default` | Change the defaults, for all your models at once. A value you changed for one model stays. Delete a line to get the built-in value back |
 | `bench [--runs N]` | Measure writing and reading speed. `--runs 2` measures twice in a row and shows both runs and the average |
-| `learn` | Keep the experts your own prompts use in VRAM. It only knows the server's last run, so use the model for a while first |
+| `learn` | Tune the model to your own use. Have a typical session first, with no restart or `bench` in between, then run it. It keeps the experts that session used most in VRAM, until you run it again |
 | `clear [--yes]` | Go through everything that built up and ask before deleting each: files of models that are gone, temporary folders, stopped containers, old images, and the counts of the model in use |
 | `doctor` | Look for BIOS, driver and memory problems, such as Resizable BAR, the RAM's XMP profile and the PCIe slot |
 | `--config FILE.yaml [--check]` | The original program, run inside Docker |

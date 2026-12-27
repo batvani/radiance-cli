@@ -32,7 +32,7 @@ Settings
 
 Speed and problems
   bench [--runs N]    measure decode and prefill speed, N times in a row
-  learn               keep the experts your own prompts use in VRAM
+  learn               tune to your own use: have a typical session first, then run this
   clear               find leftovers of this tool and delete them, one question each
   doctor              look for BIOS, driver and memory problems
 
@@ -44,7 +44,7 @@ Options: -h, --help (also after any command)   -V, --version
 import argparse, base64, copy, datetime, difflib, glob, hashlib, html, http.client, json, os, re, shlex, shutil, signal, socket, subprocess, sys, tempfile, time, types
 import urllib.error, urllib.parse, urllib.request, uuid, zipfile
 
-VERSION = "1.11.0"
+VERSION = "1.11.1"
 HOME = os.path.expanduser("~")
 CONF_HOME = os.environ.get("XDG_CONFIG_HOME", HOME + "/.config")
 STATE_HOME = os.environ.get("XDG_STATE_HOME", HOME + "/.local/state")
@@ -2223,7 +2223,9 @@ def parser():
     q.add_argument("--default", action="store_true", help="change the defaults instead, for every model that has no value of its own")
     q = add("bench", cmd_bench, "Measure decode and prefill speed of the running server.")
     q.add_argument("--runs", type=int, default=1, metavar="N", help="measure N times in a row, and show each run and the average (default 1)")
-    add("learn", cmd_learn, "Keep the experts your own prompts use in VRAM, then restart.")
+    add("learn", cmd_learn, "Tune the model to your own use. First have a typical session: use the model as you "
+        "normally do, with no restart or bench in between. Then run this. It keeps the experts that session used most in VRAM, "
+        "and restarts the server. It only knows the last session, and stays in use until you run it again.")
     q = add("clear", cmd_clear, "Go through everything that built up and ask before deleting each: settings and counts of models "
             "that are gone, temporary folders, stopped containers, old radiance images, and what was recorded about "
             "the active model. Your settings and model files stay.")
