@@ -12,7 +12,8 @@ Server
   serve               run in this terminal until Ctrl+C
 
 Use
-  run "question"      ask one question, nothing is remembered (--image FILE, --no-think)
+  run "question"      ask one question, nothing is remembered (--image FILE, --no-think);
+                      text piped into it goes along: git diff | radiance run "explain this"
   chat [FILE ...]     chat in the terminal, with pictures and files; deleted when you leave
   connect [APP]       show the settings to paste into Claude Code, Codex, OpenCode and others
 
@@ -20,6 +21,11 @@ Models
   list                list .rad files; * marks the active one, and which have changed settings
   show [MODEL]        sizes, drafter and vision of a model
   use [MODEL]         switch model (each keeps its settings), or measure the card again for the current one
+
+Docker images
+  image               list your radiance images; * marks the one in use
+  image use [NAME]    switch to another image, the newest unless you name one
+  image remove NAME   delete an image you no longer need
 
 Settings
   config              print the current config, your changes first
@@ -33,6 +39,7 @@ Settings
 Speed and problems
   bench [--runs N]    measure decode and prefill speed, N times in a row
   learn               tune to your own use: have a typical session first, then run this
+  learn --undo        forget that again
   clear               find leftovers of this tool and delete them, one question each
   doctor              look for BIOS, driver and memory problems
 
@@ -41,10 +48,10 @@ The original syntax works too, and runs inside Docker:
 
 Options: -h, --help (also after any command)   -V, --version
 """
-import argparse, base64, copy, datetime, difflib, glob, hashlib, html, http.client, json, os, re, shlex, shutil, signal, socket, subprocess, sys, tempfile, time, types
+import argparse, base64, copy, datetime, difflib, glob, hashlib, html, http.client, json, os, re, shlex, shutil, signal, socket, stat, subprocess, sys, tempfile, time, types
 import urllib.error, urllib.parse, urllib.request, uuid, zipfile
 
-VERSION = "1.11.1"
+VERSION = "1.12.0"
 HOME = os.path.expanduser("~")
 CONF_HOME = os.environ.get("XDG_CONFIG_HOME", HOME + "/.config")
 STATE_HOME = os.environ.get("XDG_STATE_HOME", HOME + "/.local/state")
@@ -59,6 +66,7 @@ MIB, GIB = 1 << 20, 1 << 30
 CTX = 131072
 PORT = 8000
 BUILD = "Build one from https://github.com/opengfx1030/radiance with: docker/build.sh -t gfx1030"
+GET_MODEL = "Look for one here: https://huggingface.co/models?search=Qwen4-35B-A3B+radiance"
 
 
 class Problem(RuntimeError):
@@ -525,17 +533,84 @@ def find_model(name):
     if len(hits) == 1:
         return hits[0]
     if not hits:
-        raise Problem(("no model matches '%s'" % name if name else "no Qwen4 .rad file found") + " under ~/Models; see: radiance list")
+        raise Problem(("no model matches '%s'" % name if name else "no Qwen4 .rad file found") + " under ~/Models" +
+                      ("; see: radiance list" if found else ". " + GET_MODEL))
     raise Problem("which model? Name one:\n  " + "\n  ".join("radiance use " + os.path.basename(h) for h in hits))
 
 
+def images():
+    """[(id, name, size, when it was built)] of the local radiance images, newest first."""
+    r = docker("images", "radiance", "--format", "{{.ID}}\t{{.Repository}}:{{.Tag}}\t{{.Size}}\t{{.CreatedAt}}")
+    return sorted((l.split("\t") for l in r.stdout.splitlines() if l.count("\t") == 3), key=lambda i: i[3], reverse=True)
+
+
+def untagged(name):
+    return name.endswith("<none>")
+
+
+def newest(found):
+    """(id, name) of the newest image that has a name."""
+    for iid, name, _, _ in found:
+        if not untagged(name):
+            return iid, name
+    raise Problem("no local Docker image called radiance. " + BUILD)
+
+
 def pick_image():
-    """The newest local radiance image."""
-    r = docker("images", "radiance", "--format", "{{.Repository}}:{{.Tag}}")
-    tags = [t for t in r.stdout.split() if not t.endswith("<none>")]
-    if not tags:
+    return newest(images())[1]
+
+
+def image_in_use(s, found):
+    """The id of the image the settings name, or None."""
+    return next((i for i, name, _, _ in found if s and s["image"] in (i, name, name.replace(":latest", ""))), None)
+
+
+def find_image(name, found):
+    """What Docker calls the image `name`: a full name, only its tag, or an id."""
+    for iid, full, _, _ in found:
+        if name in (iid, full, full.partition(":")[2], full.replace(":latest", "")) and not untagged(name):
+            return iid if untagged(full) else full
+    raise Problem("no radiance image called '%s'; see: radiance image" % name)
+
+
+def say_newer(s):
+    """Once an image was chosen with `image use`, only one built after that is news."""
+    found = images()
+    now = image_in_use(s, found)
+    top = next((i for i in found if not untagged(i[1])), None)
+    if now and top and top[0] not in (now, s.get("seen-image")):
+        note("there is a newer image, %s. Switch to it: radiance image use" % top[1])
+
+
+def cmd_image(a):
+    """List, switch and delete the Docker images. Nothing is downloaded or built."""
+    found = images()
+    if not found:
         raise Problem("no local Docker image called radiance. " + BUILD)
-    return tags[0]
+    if a.action == "use":
+        name = find_image(a.name, found) if a.name else newest(found)[1]
+        cmd_use(types.SimpleNamespace(model=None, docker_image=name))
+        s = load()
+        s["seen-image"] = next((i[0] for i in found if not untagged(i[1])), None)
+        return save(s)
+    s = saved()
+    now = image_in_use(s, found)
+    if a.action == "remove":
+        names = [find_image(n, found) for n in a.names]
+        for n in names:
+            if s and n in (now, s["image"], s["image"] + ":latest"):
+                raise Problem("%s is the image in use, nothing was removed. Switch first: radiance image use NAME" % n)
+        for n in names:
+            r = docker("rmi", n)
+            if r.returncode:
+                raise Problem("could not remove %s: %s" % (n, r.stderr.strip()))
+            print("removed %s" % n)
+        return
+    names = [i if untagged(name) else name for i, name, _, _ in found]
+    w = max(map(len, names))
+    print("  %-*s  %-10s  %s" % (w, "NAME", "BUILT", "SIZE"))
+    for n, (iid, _, big, built) in zip(names, found):
+        print("%s %-*s  %-10s  %s" % ("*" if iid == now else " ", w, n, built[:10], big))
 
 
 def pick_kernels(image, model):
@@ -606,10 +681,10 @@ def setup(model, image=None, old=None, info=None):
     old = old or {"models": {}, "port": free_port(PORT)}
     s = {"image": image or pick_image(), "active": model, "port": old["port"], "unsupported": [], "pool-extra-mib": 0,
          "models": {model: {}, **old["models"]}, "written": old.get("written", {}),
-         "defaults": old.get("defaults", {})}
+         "defaults": old.get("defaults", {}), "seen-image": old.get("seen-image")}
     r = docker("image", "inspect", "-f", '{{.Created}} {{index .Config.Labels "org.opencontainers.image.revision"}}', s["image"])
     if r.returncode:
-        raise Problem("no Docker image called %s; see: docker images radiance" % s["image"])
+        raise Problem("no Docker image called %s; see: radiance image" % s["image"])
     if healthy(s):
         raise Problem(port_taken(s))
     built = r.stdout.split()
@@ -643,7 +718,7 @@ def cmd_list(a):
     s = load() if saved() else {"active": "", "models": {}}
     found = models()
     if not found:
-        raise Problem("no .rad files under ~/Models")
+        raise Problem("no .rad files under ~/Models. " + GET_MODEL)
     w = max(len(os.path.basename(m)) for m in found)
     print("  %-*s  %9s  %-10s  %s" % (w, "NAME", "SIZE", "SETTINGS", "FOLDER"))
     for m in found:
@@ -656,12 +731,14 @@ def cmd_show(a):
     s = load()
     model = find_model(a.model) if a.model else s["active"]
     i = inspect(s["image"], model) if a.model else s["info"]
+    m = effective(dict(s, active=model, info=i, models={model: {}, **s["models"]}))["models"]
+    place = lambda key: {"disk": "read from the SSD", "ram": "in RAM", "vram": "in VRAM"}.get(m.get(key), "placed by radiance")
     print("model          %s" % os.path.basename(model))
     print("file           %s" % gib(i["total"]))
-    print("n-gram table   %s, read from the SSD" % gib(i["ple"]))
+    print("n-gram table   %s, %s" % (gib(i["ple"]), place("ngram-placement")))
     print("experts        %s, in VRAM as far as they fit, the rest in RAM" % gib(i["experts"]))
-    print("other weights  %s, in VRAM (token embedding: %s in RAM)"
-          % (gib(i["total"] - i["ple"] - i["experts"] - i["embed"]), gib(i["embed"])))
+    print("other weights  %s, in VRAM (token embedding: %s, %s)"
+          % (gib(i["total"] - i["ple"] - i["experts"] - i["embed"]), gib(i["embed"]), place("embedding-placement")))
     print("drafter        %s" % {"dflash2": "DFlash2", "mtp": "MTP", "none": "none"}[i["drafter"]])
     print("vision         %s" % ("yes" if i["vision"] else "no"))
 
@@ -779,20 +856,16 @@ def since(stamp):
 POOL_HINT = re.compile(r"host-pool-mib|do not fit|does not fit|pinned host pool|insufficient", re.I)
 
 
+def failed_start(why, end=None):
+    """The Problem for a start that failed. `end`: the part that decides whether the pool was too small."""
+    return (PoolTooSmall if POOL_HINT.search(why if end is None else end) else Problem)(why)
+
+
 def start(s, timeout=900):
     """Check and save `s`, start the server with it and wait until it answers."""
-    def failed(why):
-        return (PoolTooSmall if POOL_HINT.search(why) else Problem)(why)
-
-    def broke(what):
-        log = journal(1000)
-        stop()
-        # only the end decides: ordinary lines before it mention the pool too
-        return (PoolTooSmall if POOL_HINT.search("\n".join(log.splitlines()[-30:])) else Problem)(what + "\n" + log)
-
     err = check(s)
     if err:
-        raise failed("radiance rejects the config:\n" + err)
+        raise failed_start("radiance rejects the config:\n" + err)
     save(s)
     stop()
     if healthy(s):
@@ -802,7 +875,18 @@ def start(s, timeout=900):
                *box_args(s["active"]), s["image"], "--config", config_in_box(s))
     if r.returncode:
         docker("rm", "-f", BOX)
-        raise failed("Docker could not start it:\n" + r.stderr)
+        raise failed_start("Docker could not start it:\n" + r.stderr)
+    wait_ready(s, timeout)
+
+
+def wait_ready(s, timeout=900):
+    """Wait until the server that is loading answers. One that fails is stopped, and its log is in the Problem."""
+    def broke(what):
+        log = journal(1000)
+        stop()
+        # only the end decides: ordinary lines before it mention the pool too
+        return failed_start(what + "\n" + log, "\n".join(log.splitlines()[-30:]))
+
     t0 = time.time()
     while time.time() - t0 < timeout:
         if healthy(s):
@@ -907,11 +991,22 @@ def say_outdated(s):
 
 def cmd_start(a):
     s = load()
-    if is_active() and healthy(s):
-        print("already running: %s\n%s\n" % (os.path.basename(s["active"]), setup_line(s)))
-        summary(s)
-        return say_outdated(s)
+    if is_active():
+        up = healthy(s)
+        print("already %s: %s\n%s\n" % ("running" if up else "loading", os.path.basename(s["active"]), setup_line(s)), flush=True)
+        try:
+            if not up:
+                wait_ready(s)
+            summary(s)
+            say_newer(s)
+            return say_outdated(s)
+        except PoolTooSmall:         # bring_up() knows what to do about that
+            progress()
+        except Problem as e:
+            progress()
+            raise Problem("the server did not start.\n\n" + explain(e)) from None
     bring_up(s)
+    say_newer(s)
 
 
 def cmd_restart(a):
@@ -982,6 +1077,7 @@ def cmd_status(a):
     if now == "running":
         where(s)
         say_outdated(s)
+    say_newer(s)
     sys.exit(0 if now == "running" else 3)
 
 
@@ -1168,6 +1264,36 @@ def read_office(path, name, ext):
         raise Problem("%s is damaged or not really a %s file" % (name, ext))
 
 
+def decode(data):
+    """The text in `data`, or None when it is not text."""
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return data.decode("utf-16", "replace")
+    if b"\0" in data[:8192]:
+        return None
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data.decode("latin-1")
+
+
+def piped():
+    """[message part] with the text piped into this command, or []."""
+    try:
+        kind = os.fstat(0).st_mode
+    except OSError:                  # closed
+        return []
+    if not (stat.S_ISFIFO(kind) or stat.S_ISREG(kind) or stat.S_ISSOCK(kind)):       # a terminal or /dev/null
+        return []
+    data = sys.stdin.buffer.read(4 * MAX_TEXT + 4)       # more than this is too long in any encoding
+    if not data.strip():
+        print("note: nothing came through the pipe, so only the question is sent", file=sys.stderr)
+        return []
+    text = decode(data)
+    if text is None:
+        raise Problem("only text can be piped in. For a picture: --image FILE. For other files: radiance chat FILE")
+    return [text_part("piped text", text)]
+
+
 def attach(path):
     """(message parts, what to call it) for one file. Raises Problem with the reason it cannot."""
     path = os.path.expanduser(path)
@@ -1192,14 +1318,10 @@ def attach(path):
         return read_pdf(path, name)
     if ext in (".docx", ".odt", ".ods", ".odp", ".pptx", ".xlsx"):
         return [text_part(name, read_office(path, name, ext))], "document"
-    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
-        return [text_part(name, data.decode("utf-16", "replace"))], "text"
-    if b"\0" in data[:8192]:
+    text = decode(data)
+    if text is None:
         raise Problem("cannot read %s: it is not a picture, PDF, office or text file" % name)
-    try:
-        return [text_part(name, data.decode("utf-8-sig"))], "text"
-    except UnicodeDecodeError:
-        return [text_part(name, data.decode("latin-1"))], "text"
+    return [text_part(name, text)], "text"
 
 
 def image_part(path):
@@ -1476,11 +1598,11 @@ def cmd_run(a):
     """One question, no memory: nothing is written to disk and the server forgets it afterwards."""
     s = load()
     need_server(s)
-    pics = [image_part(p) for p in a.image or []]
+    extra = [image_part(p) for p in a.image or []] + piped()
     interrupted = True               # until the whole answer has arrived
     try:
         text = " ".join(a.text)
-        content = pics + [{"type": "text", "text": text}] if pics else text
+        content = extra + [{"type": "text", "text": text}] if extra else text
         t = stream(s, [{"role": "user", "content": content}], not a.no_think, sys.stdout.isatty())[2]
         interrupted = False
         speed(t)
@@ -1541,8 +1663,7 @@ def cmd_bench(a):
     if a.runs < 1:
         raise Problem("--runs must be 1 or more", 2)
     s = load()
-    if not healthy(s):
-        raise Problem("the server is not running. Start it: radiance start")
+    need_server(s)
     print("measuring, this takes a minute or two" + (" for each of the %d runs" % a.runs if a.runs > 1 else ""), flush=True)
     server, runs = "this server" if is_active() else "the other server on this port", []
 
@@ -1557,14 +1678,34 @@ def cmd_bench(a):
     print("One measurement can be off by about 10%")
 
 
+def counts(s):
+    """What the server counted in its last run."""
+    try:
+        with open(state(s, STATS)) as f:
+            d = json.load(f)
+    except FileNotFoundError:
+        raise Problem("no expert statistics yet; use the model for a while first") from None
+    except (OSError, ValueError):
+        d = None
+    if not isinstance(d, dict):
+        raise Problem("the expert statistics are damaged. Use the model for a while, then learn again")
+    return d
+
+
 def cmd_learn(a):
-    s = load()
-    if is_active():
+    s, was_up = load(), is_active()
+    if a.undo:
+        return unlearn(s, was_up)
+    if was_up:
         stop()                      # the counts are written at shutdown
-    if not os.path.exists(state(s, STATS)):
-        raise Problem("no expert statistics yet; use the model for a while first")
-    with open(state(s, STATS)) as f:
-        d = json.load(f)            # refuse a half-written file
+    try:
+        d = counts(s)
+    except Problem as e:
+        if not was_up:
+            raise
+        print("radiance: %s\n" % e, file=sys.stderr)       # the server comes back as it was
+        bring_up(s)
+        sys.exit(1)
     if d.get("uptime_s"):           # radiance starts the counts again each time the server starts
         seen = sum(n for k, n in (d.get("tokens") or {}).items() if k != "draft")
         print("learning from the server's last run: %s, %s tokens" % (ago(d["uptime_s"]), format(seen, ",")))
@@ -1572,8 +1713,24 @@ def cmd_learn(a):
             note("that is little. Better: use the model for a while without a restart, then learn again")
     shutil.copy2(state(s, STATS), state(s, PROFILE))
     save(s)
-    print("placement now follows your own usage; restarting")
+    print("placement now follows your own usage; restarting. To undo it: radiance learn --undo")
     bring_up(s)
+
+
+def unlearn(s, was_up):
+    """Back to radiance's own placement of the experts."""
+    if not os.path.exists(state(s, PROFILE)):
+        print("nothing was learned for %s" % os.path.basename(s["active"]))
+        return
+    if was_up:
+        stop()                      # it writes the counts once more, so delete after this
+    for f in (STATS, PROFILE):
+        if os.path.exists(state(s, f)):
+            os.remove(state(s, f))
+    save(s)                         # the config no longer names a learned placement
+    print("forgot what was learned for %s" % os.path.basename(s["active"]))
+    if was_up:
+        bring_up(s)
 
 
 # ---------------------------------------------------------------- leftovers
@@ -1646,34 +1803,13 @@ def leftovers(s):
     for cid, name, image, state_ in rows("ps", "-a", "--format", "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.State}}"):
         if re.match(r"radiance(:|$)", image) and state_ in ("exited", "dead"):
             docker_thing("stopped container: %s, from %s" % (name, image), "rm", cid)
-    images = rows("images", "radiance", "--format", "{{.ID}}\t{{.Repository}}:{{.Tag}}\t{{.Size}}")
-    now = [i for i, name, _ in images if name in (s["image"], s["image"] + ":latest")]
-    for iid, name, big in images if now else []:     # without the current image, none of them is surely old
-        if iid not in now:
-            docker_thing("Docker image not in use: %s (%s)" % (name, big), "rmi", iid if name.endswith("<none>") else name)
     return out
 
 
 def cmd_clear(a):
-    """Go through everything that built up, one question each. Settings and models in use stay."""
+    """Go through everything that built up, one question each. Whatever is in use stays."""
     s = load()
     can_ask, found = a.yes or sys.stdin.isatty(), leftovers(s)
-    learned = [f for f in (state(s, STATS), state(s, PROFILE)) if os.path.exists(f)]
-
-    def forget_learned():
-        was_up = is_active()
-        if was_up:
-            print("stopping the server, it keeps its own copy of the counts")
-            stop()                  # it writes the counts once more, so delete after this
-        for f in (STATS, PROFILE):
-            if os.path.exists(state(s, f)):
-                os.remove(state(s, f))
-        save(s)                     # the config no longer names a learned placement
-        if was_up:
-            bring_up(s)
-
-    if learned:
-        found.append(("in use, not a leftover: what counting and learn recorded about %s" % os.path.basename(s["active"]), forget_learned))
     failed = False
     for what, delete in found:
         print(what)
@@ -1690,6 +1826,10 @@ def cmd_clear(a):
         print("nothing to clear")
     elif not can_ask:
         print("\nnothing was deleted. Run it in a terminal to choose, or add --yes to delete these")
+    have = images()
+    others = {i[0] for i in have} - {image_in_use(s, have)}
+    if others:
+        print("\n%d Docker image(s) not in use, which this command leaves alone. See: radiance image" % len(others))
     sys.exit(1 if failed else 0)
 
 
@@ -2077,7 +2217,12 @@ def cmd_doctor(a):
     else:
         rep("ok", "Above 4G Decoding and Resizable BAR on")
     used = int(read(c + "/mem_info_vram_used", "0"))
-    if s is None or not is_active():
+    try:
+        found, off = images(), ""
+        running = is_active()
+    except Problem as e:
+        found, off, running = [], str(e), False
+    if s is None or not running:
         rep("note" if used > 500 * MIB else "ok", "%d MiB of VRAM used by the desktop" % (used // MIB),
             "if your processor has its own graphics, plug the monitor into the motherboard" if used > 500 * MIB else "")
     if not os.path.exists("/dev/kfd"):
@@ -2111,14 +2256,25 @@ def cmd_doctor(a):
             "BIOS: turn on the memory profile, called XMP, DOCP or EXPO" if slow else "")
     if sticks == 1:
         rep("note", "only one RAM stick, so it works at half speed", "use two equal sticks")
+    if off:
+        rep("BAD", off)
+    elif not found:
+        rep("BAD", "no local Docker image called radiance", BUILD)
+    elif s and docker("image", "inspect", s["image"]).returncode:
+        rep("BAD", "the Docker image %s is missing" % s["image"], "choose another one: radiance image use")
+    else:
+        rep("ok", "Docker works and has a radiance image")
+    if not s and not any("qwen4" in os.path.basename(m).lower() for m in models()):
+        rep("BAD", "no Qwen4 .rad file under ~/Models", GET_MODEL)
     if s:
-        if docker("image", "inspect", s["image"]).returncode:
-            rep("BAD", "the Docker image %s is missing or docker needs sudo" % s["image"], "docker images")
+        if not os.path.isfile(s["active"]):
+            rep("BAD", "the model file is gone: %s" % s["active"].replace(HOME, "~"), "connect its drive, or use another one: radiance use MODEL")
         if not s["info"]["vision"]:
             rep("note", "this model file cannot read pictures")
         dev = run(["findmnt", "-no", "SOURCE", "-T", s["active"]]).stdout
         if dev.strip() and "nvme" not in dev and "/dev/mapper" not in dev:
             rep("note", "the model is not on an NVMe drive (%s)" % dev.strip(), "move it to your NVMe drive")
+    if s and not off:
         old = len(leftovers(s))
         rep("note" if old else "ok", "%d leftover(s) of this tool" % old, "radiance clear" if old else "")
     print("\n%s" % ("%d problem(s) to fix first" % bad[0] if bad[0] else "nothing blocking"))
@@ -2171,6 +2327,9 @@ _radiance() {
         edit)     COMPREPLY=($(compgen -W "--default" -- "$cur"));;
         clear)    COMPREPLY=($(compgen -W "--yes" -- "$cur"));;
         connect)  COMPREPLY=($(compgen -W "@APPS@" -- "$cur"));;
+        learn)    COMPREPLY=($(compgen -W "--undo" -- "$cur"));;
+        image)    if [ "$COMP_CWORD" -eq 2 ]; then COMPREPLY=($(compgen -W "use remove" -- "$cur"))
+                  else COMPREPLY=($(compgen -W "$(radiance _images 2>/dev/null)" -- "$cur")); fi;;
         logs)     COMPREPLY=($(compgen -W "-f --follow --tail" -- "$cur"));;
     esac
 }
@@ -2196,7 +2355,8 @@ def parser():
     q.add_argument("-f", "--follow", action="store_true", help="keep showing new lines")
     q.add_argument("-n", "--tail", type=int, default=200, metavar="N", help="lines to show (default 200)")
     add("serve", cmd_serve, "Run the server in this terminal until Ctrl+C.")
-    q = add("run", cmd_run, "Ask one question. Nothing is remembered: every run starts fresh. To talk back and forth use: radiance chat")
+    q = add("run", cmd_run, "Ask one question. Nothing is remembered: every run starts fresh. "
+            "Text piped into it goes along with the question. To talk back and forth use: radiance chat")
     q.add_argument("text", nargs="+", metavar="QUESTION")
     q.add_argument("-i", "--image", action="append", metavar="FILE", help="add a picture (repeatable)")
     q.add_argument("--no-think", action="store_true", help="answer at once, without thinking first")
@@ -2209,7 +2369,14 @@ def parser():
     q = add("use", cmd_use, "Switch model and work out the memory split. Without MODEL: measure again, "
             "for example after moving the monitor cable.")
     q.add_argument("model", nargs="?", metavar="MODEL", help="a file, or part of its name")
-    q.add_argument("--docker-image", metavar="NAME", help="the Docker image to run, such as radiance:latest")
+    q.add_argument("--docker-image", metavar="NAME", help=argparse.SUPPRESS)      # before 1.12.0; now: image use
+    q = add("image", cmd_image, "List your radiance Docker images, newest first. * marks the one in use. Nothing is downloaded or built.")
+    c = q.add_subparsers(dest="action", metavar="ACTION")
+    k = c.add_parser("use", help="switch to another image", description="Switch to another image and measure the card again. "
+                     "Your settings stay, and a running server is restarted.")
+    k.add_argument("name", nargs="?", metavar="NAME", help="its name or only the tag, such as 2.13.0 (default: the newest)")
+    k = c.add_parser("remove", help="delete images", description="Delete images. The one in use is refused.")
+    k.add_argument("names", nargs="+", metavar="NAME", help="its name, only the tag, or the id of one without a name")
     q = add("config", cmd_config, "Print the config, or change it.")
     c = q.add_subparsers(dest="action", metavar="ACTION")
     k = c.add_parser("set", help="change settings: KEY=VALUE ...", description="Change settings. A value radiance refuses changes nothing.")
@@ -2223,12 +2390,12 @@ def parser():
     q.add_argument("--default", action="store_true", help="change the defaults instead, for every model that has no value of its own")
     q = add("bench", cmd_bench, "Measure decode and prefill speed of the running server.")
     q.add_argument("--runs", type=int, default=1, metavar="N", help="measure N times in a row, and show each run and the average (default 1)")
-    add("learn", cmd_learn, "Tune the model to your own use. First have a typical session: use the model as you "
+    q = add("learn", cmd_learn, "Tune the model to your own use. First have a typical session: use the model as you "
         "normally do, with no restart or bench in between. Then run this. It keeps the experts that session used most in VRAM, "
-        "and restarts the server. It only knows the last session, and stays in use until you run it again.")
-    q = add("clear", cmd_clear, "Go through everything that built up and ask before deleting each: settings and counts of models "
-            "that are gone, temporary folders, stopped containers, old radiance images, and what was recorded about "
-            "the active model. Your settings and model files stay.")
+        "and restarts the server. It only knows the last session, and stays in use until you run it again or undo it.")
+    q.add_argument("--undo", action="store_true", help="forget what was learned for this model, and restart the server if it runs")
+    q = add("clear", cmd_clear, "Go through the leftovers of this tool and ask before deleting each: settings and counts of models "
+            "that are gone, temporary folders and stopped containers. Your settings, model files and Docker images stay.")
     q.add_argument("-y", "--yes", action="store_true", help="delete all of it without asking, except the settings of a model whose folder is missing")
     q = add("connect", cmd_connect, "Print the settings another app needs to use the local server, for you to paste. Writes nothing.")
     q.add_argument("app", nargs="?", choices=list(APPS), metavar="APP", help=", ".join(APPS) + " (default: list them)")
@@ -2238,6 +2405,7 @@ def parser():
     q.add_argument("shell", nargs="?", choices=["bash"], default="bash")
     commands = list(sub.choices)
     add("_models", lambda a: print("\n".join(os.path.basename(m) for m in models())), "")       # for Tab completion
+    add("_images", lambda a: print("\n".join(n.partition(":")[2] for _, n, _, _ in images() if not untagged(n))), "")
     return p, commands
 
 
@@ -2251,7 +2419,7 @@ def dispatch(argv):
     if argv[0].split("=")[0] == "--config":
         return passthrough(argv)
     p, commands = parser()
-    if argv[0] not in commands + ["_models"]:
+    if argv[0] not in commands + ["_models", "_images"]:
         near = difflib.get_close_matches(argv[0], commands, 1)
         raise Problem("unknown command '%s'%s\nSee: radiance --help" % (argv[0], ". Did you mean '%s'?" % near[0] if near else ""), 2)
     if argv == ["run"]:

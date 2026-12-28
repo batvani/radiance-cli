@@ -1,0 +1,29 @@
+# A tag such as v1.12.0 becomes a release. Its notes are the message of the tag.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  tests:
+    uses: ./.github/workflows/tests.yml
+  release:
+    needs: tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: The tag must match VERSION
+        run: grep -qxF "VERSION = \"${TAG#v}\"" radiance
+      - name: Publish
+        run: |
+          git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
+          git tag -l --format='%(contents)' "$TAG" > "$RUNNER_TEMP/notes"
+          sha256sum radiance install.sh > SHA256SUMS
+          gh release create "$TAG" radiance install.sh SHA256SUMS --verify-tag --title "$TAG" --notes-file "$RUNNER_TEMP/notes"

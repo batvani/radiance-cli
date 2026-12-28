@@ -1,0 +1,16 @@
+name: Something does not work
+description: Report a problem with radiance-cli
+body:
+  - type: textarea
+    attributes:
+      label: What happened, and what did you expect?
+      description: Include the command you typed and what it printed.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Output of `radiance --version` and `radiance doctor`
+      description: Read it before you post it. It describes your PC.
+      render: text
+    validations:
+      required: true

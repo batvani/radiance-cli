@@ -18,7 +18,8 @@ change the vision without being told to.
 ## Layout
 
 - `radiance`: the whole tool. Sections are marked `# ---- name`. The docstring is the `--help` text
-- `install.sh`: installs or updates the command and its Tab completion, from the project folder or with curl from GitHub
+- `install.sh`: installs or updates the command and its Tab completion, from the project folder or from the latest release
+- `.github/workflows`: `tests.yml` runs the tests on each push, `release.yml` turns a tag into a release
 - `tests/test_radiance.py`: the tests. `tests/fakebin/docker` and `tests/mock_server.py` stand in for Docker and the server
 - `examples/qwen4-rx6800xt.yaml`: a working Qwen4 setup, kept on purpose as a reference. Do not remove it
 - `tests/run_cli.py`: runs the real file with a pretend card, fixed RAM and a free port
@@ -26,6 +27,9 @@ change the vision without being told to.
 Run `python3 -m unittest discover tests` after each change. `RADIANCE_BIN=/path/to/radiance` checks the generated
 config with a real binary; a CPU-only build is enough. A new command goes in `parser()`, the docstring, the completion
 script and the README table.
+
+To release: set `VERSION`, commit, push `main`, wait for the tests, then `git tag -a vX.Y.Z --cleanup=verbatim -F NOTES`
+and push only that tag. Its message becomes the release notes.
 
 ## How it works
 
@@ -44,7 +48,8 @@ script and the README table.
 - Errors for the user are `raise Problem(...)`, printed by `main()`. `Refused` is a setting that cannot be used,
   `PoolTooSmall` makes `bring_up()` retry.
 - `leftovers()` lists every place where files build up, for `clear` and `doctor`. A feature that leaves something behind
-  adds it there.
+  adds it there. Nothing in use goes in it, and no Docker images: the user built those, and `image` manages them.
+- `image use` records the newest image as `seen-image`, so `say_newer()` stays quiet after a switch back on purpose.
 - `connect` only prints settings for the user to paste, for every app in `APPS`. It never writes to another app's files
   (decided on purpose). `strata connect APP` is the reference for the formats.
 - `size_pool()` sizes the pinned RAM for experts that do not fit beside a full context. Its 2400 MiB overhead is an
