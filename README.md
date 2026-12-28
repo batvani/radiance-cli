@@ -7,6 +7,8 @@ That is the only model family it sets up by itself, and the only kind of card it
 It measures your card and model, works out what goes in VRAM and what goes in RAM, and writes the config for you.
 Default setup: 128K context, pictures handled in VRAM, the large n-gram table read from the SSD.
 
+![A terminal running radiance start, list and show with a Qwen4-35B-A3B model](assets/hero.png)
+
 ```console
 $ radiance start
 $ radiance run "What is in this picture?" --image photo.png
