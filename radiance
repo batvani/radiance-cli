@@ -47,6 +47,7 @@ The original syntax works too, and runs inside Docker:
   radiance --config FILE.yaml [--check]
 
 Options: -h, --help (also after any command)   -V, --version
+Every option of a command has a short form too, such as -r for --runs: radiance bench --help
 """
 import argparse, base64, copy, datetime, difflib, glob, hashlib, html, http.client, json, os, re, shlex, shutil, signal, socket, stat, subprocess, sys, tempfile, time, types
 import urllib.error, urllib.parse, urllib.request, uuid, zipfile
@@ -759,7 +760,7 @@ def cmd_use(a):
             os.replace(config_file(moved), config_file(model))
     was_up, failed = is_active(), False
     if was_up:
-        print("stopping the server to measure free memory")
+        print("restarting the server: it has to stop while free memory is measured")
         stop()
     try:
         s = setup(model, image, old, info)
@@ -2317,20 +2318,21 @@ _radiance() {
     if [ "$COMP_CWORD" -eq 1 ]; then
         COMPREPLY=($(compgen -W "@CMDS@ --config --help --version" -- "$cur")); return
     fi
-    case "$prev" in --image|--config) compopt -o filenames; COMPREPLY=($(compgen -f -- "$cur")); return;; esac
+    case "$prev" in -i|--image|--config) compopt -o filenames; COMPREPLY=($(compgen -f -- "$cur")); return;; esac
     case "$cmd" in
         use|show) COMPREPLY=($(compgen -W "$(radiance _models 2>/dev/null)" -- "$cur"));;
         config)   [ "$COMP_CWORD" -eq 2 ] && COMPREPLY=($(compgen -W "set unset reset keys" -- "$cur"));;
-        chat)     compopt -o filenames; COMPREPLY=($(compgen -f -- "$cur"));;
-        run)      COMPREPLY=($(compgen -W "--image --no-think" -- "$cur"));;
-        bench)    COMPREPLY=($(compgen -W "--runs" -- "$cur"));;
-        edit)     COMPREPLY=($(compgen -W "--default" -- "$cur"));;
-        clear)    COMPREPLY=($(compgen -W "--yes" -- "$cur"));;
+        chat)     if [[ $cur == -* ]]; then COMPREPLY=($(compgen -W "-n --no-think" -- "$cur"))
+                  else compopt -o filenames; COMPREPLY=($(compgen -f -- "$cur")); fi;;
+        run)      COMPREPLY=($(compgen -W "-i --image -n --no-think" -- "$cur"));;
+        bench)    COMPREPLY=($(compgen -W "-r --runs" -- "$cur"));;
+        edit)     COMPREPLY=($(compgen -W "-d --default" -- "$cur"));;
+        clear)    COMPREPLY=($(compgen -W "-y --yes" -- "$cur"));;
         connect)  COMPREPLY=($(compgen -W "@APPS@" -- "$cur"));;
-        learn)    COMPREPLY=($(compgen -W "--undo" -- "$cur"));;
+        learn)    COMPREPLY=($(compgen -W "-u --undo" -- "$cur"));;
         image)    if [ "$COMP_CWORD" -eq 2 ]; then COMPREPLY=($(compgen -W "use remove" -- "$cur"))
                   else COMPREPLY=($(compgen -W "$(radiance _images 2>/dev/null)" -- "$cur")); fi;;
-        logs)     COMPREPLY=($(compgen -W "-f --follow --tail" -- "$cur"));;
+        logs)     COMPREPLY=($(compgen -W "-f --follow -n --tail" -- "$cur"));;
     esac
 }
 complete -F _radiance radiance
@@ -2359,10 +2361,10 @@ def parser():
             "Text piped into it goes along with the question. To talk back and forth use: radiance chat")
     q.add_argument("text", nargs="+", metavar="QUESTION")
     q.add_argument("-i", "--image", action="append", metavar="FILE", help="add a picture (repeatable)")
-    q.add_argument("--no-think", action="store_true", help="answer at once, without thinking first")
+    q.add_argument("-n", "--no-think", action="store_true", help="answer at once, without thinking first")
     q = add("chat", cmd_chat, "Chat in the terminal. Paste pictures with Ctrl+V, drag files in. The chat is deleted when you leave.")
     q.add_argument("files", nargs="*", metavar="FILE", help="attach files to the first message")
-    q.add_argument("--no-think", action="store_true", help="start with thinking off")
+    q.add_argument("-n", "--no-think", action="store_true", help="start with thinking off")
     add("list", cmd_list, "List the .rad files under ~/Models. * marks the active one.")
     q = add("show", cmd_show, "Show a model's sizes, drafter and vision support.")
     q.add_argument("model", nargs="?", metavar="MODEL", help="a file, or part of its name (default: the active one)")
@@ -2387,13 +2389,13 @@ def parser():
     c.add_parser("keys", help="list every setting radiance knows", description="Every setting radiance knows. Leave out the leading -- in config set.")
     q = add("edit", cmd_edit, "Open the config in your text editor ($VISUAL, $EDITOR or nano). It is checked when you close it; "
         "a value radiance refuses changes nothing.")
-    q.add_argument("--default", action="store_true", help="change the defaults instead, for every model that has no value of its own")
+    q.add_argument("-d", "--default", action="store_true", help="change the defaults instead, for every model that has no value of its own")
     q = add("bench", cmd_bench, "Measure decode and prefill speed of the running server.")
-    q.add_argument("--runs", type=int, default=1, metavar="N", help="measure N times in a row, and show each run and the average (default 1)")
+    q.add_argument("-r", "--runs", type=int, default=1, metavar="N", help="measure N times in a row, and show each run and the average (default 1)")
     q = add("learn", cmd_learn, "Tune the model to your own use. First have a typical session: use the model as you "
         "normally do, with no restart or bench in between. Then run this. It keeps the experts that session used most in VRAM, "
         "and restarts the server. It only knows the last session, and stays in use until you run it again or undo it.")
-    q.add_argument("--undo", action="store_true", help="forget what was learned for this model, and restart the server if it runs")
+    q.add_argument("-u", "--undo", action="store_true", help="forget what was learned for this model, and restart the server if it runs")
     q = add("clear", cmd_clear, "Go through the leftovers of this tool and ask before deleting each: settings and counts of models "
             "that are gone, temporary folders and stopped containers. Your settings, model files and Docker images stay.")
     q.add_argument("-y", "--yes", action="store_true", help="delete all of it without asking, except the settings of a model whose folder is missing")

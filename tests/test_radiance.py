@@ -2,7 +2,7 @@
 
 RADIANCE_BIN=/path/to/radiance makes the config checks use a real radiance binary (a CPU-only build is enough).
 """
-import hashlib, json, os, pty, select, shutil, signal, socket, subprocess, sys, tempfile, time, unittest, zipfile
+import argparse, hashlib, json, os, pty, select, shutil, signal, socket, subprocess, sys, tempfile, time, unittest, zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -619,7 +619,7 @@ class Speed(Case):
         self.cli("start")
         self.cli("bench")
         one = len(self.requests())
-        out = self.cli("bench", "--runs", "2")
+        out = self.cli("bench", "-r", "2")
         self.assertEqual(len(self.requests()), 3 * one)
         speed = ": writing 100.0 tok/s, reading 2000 tok/s, 60% of drafts accepted\n"
         self.assertIn("this server, run 1" + speed + "this server, run 2" + speed + "average" + speed, out)
@@ -647,7 +647,7 @@ class Speed(Case):
         self.assertIn("expert-profile", self.config())
         self.cli("clear", "--yes")
         self.assertEqual(len(os.listdir(state)), 2)              # in use, so not a leftover
-        self.assertIn("forgot", self.cli("learn", "--undo"))
+        self.assertIn("forgot", self.cli("learn", "-u"))
         self.assertEqual(os.listdir(state), [])
         self.cli("status")
         self.assertNotIn("expert-profile", self.config())
@@ -1028,6 +1028,22 @@ class CommandLine(Case):
         r = subprocess.run(["bash", "-c", 'source <(radiance completion); COMP_WORDS=(radiance st); COMP_CWORD=1; '
                             '_radiance; echo "${COMPREPLY[@]}"'], env=self.env, text=True, capture_output=True)
         self.assertEqual(r.stdout.split(), ["start", "stop", "status"])
+
+    def test_every_option_has_a_short_form_and_completion(self):
+        def options(p):
+            for x in p._actions:
+                if isinstance(x, argparse._SubParsersAction):
+                    for q in x.choices.values():
+                        yield from options(q)
+                elif x.option_strings and x.dest != "help" and x.help != argparse.SUPPRESS:
+                    yield p.prog.split()[1], x.option_strings
+        found = list(options(run_cli.load().parser()[0]))
+        self.assertIn(("bench", ["-r", "--runs"]), found)
+        for cmd, names in found:
+            self.assertTrue(any(len(n) == 2 for n in names), (cmd, names))
+            r = subprocess.run(["bash", "-c", 'source <(radiance completion); COMP_WORDS=(radiance %s -); COMP_CWORD=2; '
+                                '_radiance; printf "%%s\\n" "${COMPREPLY[@]}"' % cmd], env=self.env, text=True, capture_output=True)
+            self.assertLessEqual(set(names), set(r.stdout.split()), cmd)
 
 
 if __name__ == "__main__":

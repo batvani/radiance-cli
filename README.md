@@ -68,7 +68,7 @@ If you also have the original `radiance` program installed, the one that comes f
 | `doctor` | Check that Docker, an image and a model are there, and look for BIOS, driver and memory problems, such as Resizable BAR, the RAM's XMP profile and the PCIe slot |
 | `--config FILE.yaml [--check]` | The original program, run inside Docker |
 
-Every command has `--help`. The dashboard is at `http://127.0.0.1:8000/`, the OpenAI-compatible API at
+Every command has `--help`, and every option of a command has a short form, such as `-r` for `--runs`. The dashboard is at `http://127.0.0.1:8000/`, the OpenAI-compatible API at
 `http://127.0.0.1:8000/v1` with model name `qwen4`.
 
 ## Other apps
