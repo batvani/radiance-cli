@@ -25,7 +25,12 @@ if __name__ == "__main__":
                      "mem_info_vram_used": 2388631552 + on() * 12 * q.GIB, "current_link_width": 16}.items():
             with open(card + "/" + k, "w") as f:
                 f.write(str(v))
+        os.makedirs(card + "/drm/renderD128", exist_ok=True)
+        os.makedirs(q.KFD + "/1", exist_ok=True)
+        with open(q.KFD + "/1/properties", "w") as f:
+            f.write("vendor_id 4098\ndrm_render_minor 128\ngfx_target_version 100300\n")
         return card
+    q.KFD = os.environ["FAKE_DIR"] + "/kfd"
     q.card = pretend_card
     q.meminfo = lambda key: int(31.2 * q.GIB) - (key == "MemAvailable" and on()) * 15 * q.GIB
     q.gid = lambda name: "105"

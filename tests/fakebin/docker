@@ -4,7 +4,8 @@
 FAKE_DIR   folder for its state (box.json, calls.log)
 FAKE_MODE  words: old (image refuses newer keys), upstream (libr2d only), nocard (no kernels), down (daemon off),
            newcard (kernels for another card), nocheck (the daemon goes off before --check), litter (an old container and old images),
-           newer (a newer image too), noimage (no radiance image)
+           newer (a newer image too), noimage (no radiance image), legacy (the image has a registry name too),
+           notradiance (an image of something else), pullfail, badstart (a pulled image does not start), oldbad (nor does the first one)
 FAKE_POOL  MiB of host-pool-mib below which the server "fails" to start
 """
 import json, os, re, signal, subprocess, sys, time
@@ -48,7 +49,37 @@ if a[0] == "ps":
     if "litter" in MODE:
         print("c0\told_box\tradiance:old\texited\nc1\tbusy\tradiance:old\trunning\nc2\tother\tpostgres:17\texited")
     sys.exit()
+store = D + "/tags.json"
+tags = json.load(open(store)) if os.path.exists(store) else {}
+if a[0] == "pull":
+    print("layer 1: Downloading")
+    if "pullfail" in MODE:
+        fail("pull failed")
+    tags[a[1]] = "sha256:" + os.environ.get("FAKE_BUILD", "1") * 64
+    json.dump(tags, open(store, "w"))
+    sys.exit()
+if a[0] == "tag":
+    tags[a[2]] = a[1]
+    json.dump(tags, open(store, "w"))
+    sys.exit()
+if a[0] == "rmi" and a[1] in tags:
+    del tags[a[1]]
+    json.dump(tags, open(store, "w"))
+    sys.exit()
+if a[:2] == ["image", "inspect"] and len(a) == 3:
+    if a[2] not in tags and not a[2].startswith(("radiance:", "i", "sha256:")) and not ("legacy" in MODE and "example" in a[2]):
+        fail("No such image: " + a[2])
+    iid = a[2] if a[2].startswith("sha256:") else tags.get(a[2], "sha256:i1")
+    names = [name for name in tags if tags[name] == iid]
+    if "legacy" in MODE:
+        names += [IMAGE, "registry.example/engine:nightly"]
+    print(json.dumps([{"Id": iid, "RepoTags": names, "Config": {"Labels": {
+        "org.opencontainers.image.version": os.environ.get("FAKE_VERSION", "2.14.0")}}}]))
+    sys.exit()
 if a[0] == "images":
+    for name, iid in tags.items():
+        if name.startswith("radiance:"):
+            print(iid[7:19], name, "1GB", "2026-12-29", sep="\t")
     rows = [("i3", "radiance:old", "11-01")] * ("litter" in MODE) + [("i1", IMAGE, "12-19")] + [("i1", "radiance:same", "12-19")] * ("litter" in MODE) + \
         [("i2", "radiance:<none>", "12-01")] + [("i4", "radiance:new", "12-25")] * ("newer" in MODE)
     for i, name, day in rows * ("noimage" not in MODE):
@@ -60,7 +91,7 @@ if a[0] == "rmi" or a[:2] == ["rm", "c0"]:
         fail("image is being used")
     sys.exit()
 if a[0] == "image":
-    if a[-1] not in (IMAGE, "radiance:new"):
+    if a[-1] not in (IMAGE, "radiance:new") and a[-1] not in tags:
         sys.exit(1)
     print("2026-12-19T10:00:00Z f7c4aab368ee6f1cb9bd682946888d2c24b2836b")
     sys.exit()
@@ -72,6 +103,8 @@ if a[0] == "run" and "--rm" in a and "--entrypoint" not in a:          # radianc
 if a[0] == "run" and "--rm" in a:
     i = a.index("--entrypoint")
     program, rest = a[i + 1], a[i + 3:]
+    if "notradiance" in MODE:
+        fail("exec: rad-info: executable file not found in $PATH", 127)
     if program == "rad-info" and rest[0] == "--plugins":
         lib = "libr2d" if "upstream" in MODE else "libnew" if "newcard" in MODE else "libgfx1030"
         gone = ", no device code for this card" if "nocard" in MODE else ", built for gfx1030"
@@ -104,6 +137,10 @@ if a[0] == "run" and "--rm" in a:
     sys.exit()
 
 if a[0] == "run":                                                      # start the server
+    if "badstart" in MODE and "radiance:2.14.0" in a:
+        fail("new engine failed")
+    if "oldbad" in MODE and IMAGE in a:
+        fail("old engine failed")
     y = open(host(a[-1])).read()
     pool = int(re.search(r"host-pool-mib: (\d+)", y).group(1))
     if pool < int(os.environ.get("FAKE_POOL", 0)):

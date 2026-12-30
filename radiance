@@ -23,6 +23,9 @@ Models
   use [MODEL]         switch model (each keeps its settings), or measure the card again for the current one
 
 Docker images
+  update              update the installed CLI and Bash completion
+  image install [IMAGE]  install the official or a custom Docker image
+  image update        pull from the selected image source
   image               list your radiance images; * marks the one in use
   image use [NAME]    switch to another image, the newest unless you name one
   image remove NAME   delete an image you no longer need
@@ -40,7 +43,7 @@ Speed and problems
   bench [--runs N]    measure decode and prefill speed, N times in a row
   learn               tune to your own use: have a typical session first, then run this
   learn --undo        forget that again
-  clear               find leftovers of this tool and delete them, one question each
+  clean               find leftovers of this tool and delete them, one question each
   doctor              look for BIOS, driver and memory problems
 
 The original syntax works too, and runs inside Docker:
@@ -52,7 +55,7 @@ Every option of a command has a short form too, such as -r for --runs: radiance 
 import argparse, base64, copy, datetime, difflib, glob, hashlib, html, http.client, json, os, re, shlex, shutil, signal, socket, stat, subprocess, sys, tempfile, time, types
 import urllib.error, urllib.parse, urllib.request, uuid, zipfile
 
-VERSION = "1.12.0"
+VERSION = "1.13.0"
 HOME = os.path.expanduser("~")
 CONF_HOME = os.environ.get("XDG_CONFIG_HOME", HOME + "/.config")
 STATE_HOME = os.environ.get("XDG_STATE_HOME", HOME + "/.local/state")
@@ -66,7 +69,7 @@ MODEL_DIRS = (HOME + "/Models", HOME + "/models")
 MIB, GIB = 1 << 20, 1 << 30
 CTX = 131072
 PORT = 8000
-BUILD = "Build one from https://github.com/opengfx1030/radiance with: docker/build.sh -t gfx1030"
+INSTALL_IMAGE = "Install one: radiance image install [IMAGE]"
 GET_MODEL = "Look for one here: https://huggingface.co/models?search=Qwen4-35B-A3B+radiance"
 
 
@@ -227,6 +230,20 @@ def card():
     return best
 
 
+KFD = "/sys/class/kfd/kfd/topology/nodes"
+
+
+def card_target():
+    """What kernels for the card are called, such as gfx1030, or "" when the driver does not say."""
+    minor = [os.path.basename(d)[7:] for d in glob.glob((card() or "/none") + "/drm/renderD*")]
+    for path in glob.glob(KFD + "/*/properties"):
+        node = dict(l.split(" ", 1) for l in read(path).splitlines() if " " in l)
+        v = node.get("gfx_target_version", "0")
+        if node.get("drm_render_minor") in minor and v.isdigit() and int(v):
+            return "gfx%d%x%x" % (int(v) // 10000, int(v) // 100 % 100, int(v) % 100)
+    return ""
+
+
 def vram_used():
     c = card()
     return int(read(c + "/mem_info_vram_used", "0")) if c else 0
@@ -263,19 +280,19 @@ def gid(name):
 
 
 def box_args(model):
-    """The options every container needs: the card, the model's folder, the config and the state."""
+    """The options every container needs: the card, the model's folder if there is a model, the config and the state."""
     for d in (CONF, STATE):          # Docker would create a missing folder as root
         os.makedirs(d, exist_ok=True)
     # root, as in older images: from 2.13.0 on the image has a user of its own, who cannot write to the state folder
     return ["--init", "--user", "0:0", "--network", "host", "--device", "/dev/kfd", "--device", "/dev/dri",
             "--group-add", gid("render"), "--group-add", gid("video"),
             "--ulimit", "memlock=-1:-1", "--security-opt", "seccomp=unconfined",
-            "-v", os.path.dirname(model) + ":/models:ro,z", "-v", CONF + ":/config:ro,z", "-v", STATE + ":/state:z"]
+            *(["-v", os.path.dirname(model) + ":/models:ro,z"] if model else []), "-v", CONF + ":/config:ro,z", "-v", STATE + ":/state:z"]
 
 
 def tool(image, model, program, *args):
     """Run one of the image's programs once."""
-    if not os.path.isfile(model):
+    if model and not os.path.isfile(model):
         raise Problem("the model file is gone: %s\nIs its drive connected? To use another one: radiance use MODEL" % model)
     return docker("run", "--rm", *box_args(model), "--entrypoint", program, image, *args)
 
@@ -539,6 +556,190 @@ def find_model(name):
     raise Problem("which model? Name one:\n  " + "\n  ".join("radiance use " + os.path.basename(h) for h in hits))
 
 
+def cmd_update(a):
+    """Update the user installation, never a source checkout."""
+    target = HOME + "/.local/bin/radiance"
+    # /home may be a link itself. A link to a copy of the project is not an installation
+    if os.path.realpath(__file__) != os.path.realpath(os.path.dirname(target)) + "/radiance":
+        raise Problem("run the installed command: ~/.local/bin/radiance update")
+    url = os.environ.get("RADIANCE_CLI_URL", "https://github.com/batvani/radiance-cli/releases/latest/download/radiance")
+    tab = os.environ.get("XDG_DATA_HOME", HOME + "/.local/share") + "/bash-completion/completions"
+
+    def download(address):
+        with urllib.request.urlopen(address, timeout=30) as f:
+            return f.read()
+
+    try:
+        sums = download(url.rsplit("/", 1)[0] + "/SHA256SUMS").splitlines()
+        def verified(data):
+            return (hashlib.sha256(data).hexdigest() + "  radiance").encode() in sums
+
+        with open(target, "rb") as f:
+            if verified(f.read()):
+                return print("radiance-cli %s is up to date" % VERSION)
+        data = download(url)
+        if not verified(data):
+            raise Problem("the download does not match its checksum")
+        version = re.search(rb'^VERSION = "(\d+\.\d+\.\d+)"$', data, re.M)
+        if not version or b"radiance -- run the radiance inference server" not in data[:500]:
+            raise Problem("the download is not radiance-cli")
+        latest = version[1].decode()
+        if tuple(map(int, latest.split("."))) <= tuple(map(int, VERSION.split("."))):
+            return print("radiance-cli %s is already current or newer" % VERSION)
+        os.makedirs(tab, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(target)) as d, tempfile.TemporaryDirectory(dir=tab) as t:
+            candidate = d + "/radiance"
+            with open(candidate, "wb") as f:
+                f.write(data)
+            os.chmod(candidate, 0o755)
+            result = run([sys.executable, candidate, "completion"])
+            if result.returncode or not result.stdout:
+                raise Problem("the new command could not generate completion")
+            with open(t + "/radiance", "w") as f:
+                f.write(result.stdout)
+            os.replace(t + "/radiance", tab + "/radiance")
+            os.replace(candidate, target)
+        print("updated radiance-cli to " + latest)
+    except (OSError, http.client.HTTPException, ValueError) as e:
+        raise Problem("could not update radiance-cli: %s" % e) from None
+
+
+# Image sources are independent of models. The last selected tag wins before first setup.
+SOURCES = CONF + "/images.json"
+OFFICIAL = "stilldeadcode/radiance:latest"
+
+
+def image_records(found):
+    try:
+        records = json.loads(read(SOURCES, "{}"))
+        ids = {name: iid for iid, name, _, _ in found}
+        return {name: item for name, item in records.items()
+                if name in ids and item["id"].removeprefix("sha256:").startswith(ids[name])}
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise Problem("cannot read image sources in " + SOURCES) from None
+
+
+def save_records(records):
+    os.makedirs(CONF, exist_ok=True)
+    with open(SOURCES + ".tmp", "w") as f:
+        json.dump(records, f, indent=2)
+    os.replace(SOURCES + ".tmp", SOURCES)
+
+
+def image_details(name):
+    r = docker("image", "inspect", name)
+    if r.returncode:
+        raise Problem("cannot inspect %s: %s" % (name, r.stderr.strip()))
+    return json.loads(r.stdout)[0]
+
+
+def image_source(name, records, required=True):
+    # Older installs may have a local alias and one unambiguous registry tag.
+    info = image_details(name)
+    tags = [t for t in info.get("RepoTags") or [] if not t.startswith("radiance:")]
+    if len(tags) != 1:
+        if not required:
+            return None
+        raise Problem("unknown image source. Choose one: radiance image install IMAGE")
+    # Pulling moves the registry tag away from this build. Remember it for rollback.
+    records[name] = {"id": info["Id"], "source": tags[0], "managed": False}
+    save_records(records)
+    return tags[0]
+
+
+def pull_image(source, found, s, records):
+    if not source or source.startswith("-") or "://" in source or re.search(r"\s", source):
+        raise Problem("use a Docker image name such as " + OFFICIAL)
+    if ":" not in source.split("/")[-1]:
+        source += ":latest"
+    repository = re.sub(r"(:[^/:]+)?(@.*)?$", "", source)
+    if repository in ("radiance", "library/radiance", "docker.io/radiance", "docker.io/library/radiance"):
+        raise Problem("use a registry name such as " + OFFICIAL)
+    current = s["image"] if s else next(reversed(records), None)
+    if current and current not in records and image_in_use(s, found):
+        image_source(current, records, required=False)
+    r = docker("image", "inspect", source)
+    old = "" if r.returncode else json.loads(r.stdout)[0]["Id"]       # the user had this name already
+    print("pulling " + source, flush=True)
+    if subprocess.run(["docker", "pull", source]).returncode:      # Docker shows its own progress and errors
+        raise Problem("could not pull " + source)
+    try:
+        add_image(source, current, found, s, records)
+    except BaseException:
+        new = image_details(source)["Id"]
+        if old and new != old:       # give the user's name back to the image it had
+            if docker("tag", old, source).returncode:
+                note("could not give the name %s back to the image it had" % source)
+            else:
+                r = docker("image", "inspect", new)
+                if not r.returncode and not json.loads(r.stdout)[0].get("RepoTags"):
+                    docker("rmi", new)
+        raise
+    finally:
+        # The image has a radiance: name now, or was refused. A second name would keep it on the disk, where no command shows it.
+        if not old and docker("rmi", source).returncode:
+            note("could not remove the name " + source)
+
+
+def add_image(source, current, found, s, records):
+    """Give a pulled image its radiance: name and switch to it."""
+    info = image_details(source)
+    iid = info["Id"]
+    short = iid.removeprefix("sha256:")[:12]
+    same = {n for i, n, _, _ in found if iid.removeprefix("sha256:").startswith(i)}      # names this build has here
+    if current in same:
+        records[current] = dict(records.get(current, {"id": iid, "managed": False}), source=source)
+        save_records(records)
+        return print(current + " is up to date")
+    kernels_in(source)               # refuse an image for other cards before touching the running server
+
+    labels = info["Config"].get("Labels") or {}
+    version = labels.get("org.opencontainers.image.version") or source.rsplit(":", 1)[-1]
+    tag = re.sub(r"[^a-zA-Z0-9_.-]", "-", version).lstrip(".-")[:100] or short
+    name = next((n for n, item in records.items() if item["id"] == iid), None)
+    created = False
+    if not name:
+        names = {n for _, n, _, _ in found}
+        name = "radiance:" + tag
+        if name in names - same:
+            name += "-" + short
+        if name in names - same:
+            raise Problem("image tag already taken: " + name)
+        created = name not in names
+        r = docker("tag", iid, name)
+        if r.returncode:
+            raise Problem(r.stderr.strip())
+    item = dict(records.pop(name, {"id": iid, "managed": created}), source=source)
+    try:
+        save_records({name: item, **records})        # before the switch, so Ctrl+C cannot lose the source; the last one is the selected one
+        if s:
+            switch_image(name)
+    except (Problem, KeyboardInterrupt, SystemExit):
+        if created and (saved() or {}).get("image") != name:
+            docker("rmi", name)
+            save_records(records)
+        raise
+    records[name] = item
+    save_records(records)
+    print("installed " + name)
+    # Keep two rollback tags, most recently selected first. Never remove a user's tag.
+    managed = [n for n in reversed(records) if records[n]["managed"] and n != name]
+    for old in managed[2:]:
+        if image_details(old)["Id"] == records[old]["id"] and not docker("rmi", old).returncode:
+            del records[old]
+        else:
+            note("could not remove " + old)
+    if len(managed) > 2:
+        save_records(records)
+
+
+def switch_image(name):
+    cmd_use(types.SimpleNamespace(model=None, docker_image=name))
+    s = load()
+    s["seen-image"] = next((i[0] for i in images() if not untagged(i[1])), None)
+    save(s)
+
+
 def images():
     """[(id, name, size, when it was built)] of the local radiance images, newest first."""
     r = docker("images", "radiance", "--format", "{{.ID}}\t{{.Repository}}:{{.Tag}}\t{{.Size}}\t{{.CreatedAt}}")
@@ -554,11 +755,12 @@ def newest(found):
     for iid, name, _, _ in found:
         if not untagged(name):
             return iid, name
-    raise Problem("no local Docker image called radiance. " + BUILD)
+    raise Problem("no local Docker image called radiance. " + INSTALL_IMAGE)
 
 
 def pick_image():
-    return newest(images())[1]
+    found = images()
+    return next(reversed(image_records(found)), None) or newest(found)[1]
 
 
 def image_in_use(s, found):
@@ -584,48 +786,84 @@ def say_newer(s):
 
 
 def cmd_image(a):
-    """List, switch and delete the Docker images. Nothing is downloaded or built."""
     found = images()
+    s = saved()
+    records = image_records(found)
+    if a.action == "install":
+        return pull_image(a.source, found, s, records)
     if not found:
-        raise Problem("no local Docker image called radiance. " + BUILD)
+        raise Problem("no local Docker image called radiance. " + INSTALL_IMAGE)
+    current = s["image"] if s else next(reversed(records), None)
+    if a.action == "update":
+        name = current or newest(found)[1]
+        source = records[name]["source"] if name in records else image_source(name, records)
+        return pull_image(source, found, s, records)
     if a.action == "use":
         name = find_image(a.name, found) if a.name else newest(found)[1]
-        cmd_use(types.SimpleNamespace(model=None, docker_image=name))
-        s = load()
-        s["seen-image"] = next((i[0] for i in found if not untagged(i[1])), None)
-        return save(s)
-    s = saved()
-    now = image_in_use(s, found)
+        if s or name not in records:
+            switch_image(name)
+        else:
+            print("selected %s for the first setup" % name)
+        if name in records:
+            records[name] = records.pop(name)
+            save_records(records)
+        return
+    now = image_in_use({"image": current}, found) if current else None
     if a.action == "remove":
         names = [find_image(n, found) for n in a.names]
         for n in names:
-            if s and n in (now, s["image"], s["image"] + ":latest"):
+            if current and n in (now, current, current + ":latest"):
                 raise Problem("%s is the image in use, nothing was removed. Switch first: radiance image use NAME" % n)
         for n in names:
+            iid = image_details(n)["Id"]
             r = docker("rmi", n)
             if r.returncode:
                 raise Problem("could not remove %s: %s" % (n, r.stderr.strip()))
+            if records.pop(n, None):
+                save_records(records)
             print("removed %s" % n)
+            left = docker("image", "inspect", iid)
+            also = [] if left.returncode else json.loads(left.stdout)[0].get("RepoTags") or []
+            if also and now and iid.removeprefix("sha256:").startswith(now):
+                note("the image stays on disk, it is the one in use")
+            elif also:
+                note("the image stays on disk, it is also called %s. To delete it: docker rmi %s" % (", ".join(also), " ".join(also)))
         return
     names = [i if untagged(name) else name for i, name, _, _ in found]
     w = max(map(len, names))
-    print("  %-*s  %-10s  %s" % (w, "NAME", "BUILT", "SIZE"))
+    print("  %-*s  %-10s  %s" % (w, "NAME", "BUILT", "SIZE") + ("  SOURCE" if records else ""))
     for n, (iid, _, big, built) in zip(names, found):
-        print("%s %-*s  %-10s  %s" % ("*" if iid == now else " ", w, n, built[:10], big))
+        source = "  " + records[n]["source"] if n in records else ""
+        print("%s %-*s  %-10s  %s%s" % ("*" if iid == now else " ", w, n, built[:10], big, source))
+
+
+SHARED = ("spechub", "libavx", "libgeneric")          # kernel libraries that are not for one card
+
+
+def kernels_in(image, model=None):
+    """(kernel libraries that run here, the card's own ones), or None if the image does not say. Refuses an image for other cards."""
+    r = tool(image, model, "rad-info", "--plugins")
+    rows = re.findall(r"^ *\d+ +(\S+) .*kernel\(s\).*built for (.*)$", r.stdout, re.M)
+    if r.returncode == 127:          # Docker's code for a program that is not there
+        raise Problem("%s is not a radiance image: it has no rad-info" % image)
+    if r.returncode or not rows:
+        return None
+    usable = [n for n, target in rows if "no device code" not in target]
+    own = [n for n, target in rows if n in usable and n not in SHARED and not target.startswith("host")]
+    if not own:
+        target = card_target()
+        raise Problem("the image %s does not work on this card%s: it has no kernels for it. Another one may: radiance image install IMAGE"
+                      % (image, target and " (%s)" % target))
+    return usable, own
 
 
 def pick_kernels(image, model):
     """The kernel libraries to load, the card's own first. None: radiance chooses."""
-    r = tool(image, model, "rad-info", "--plugins")
-    rows = re.findall(r"^ *\d+ +(\S+) .*kernel\(s\).*built for (.*)$", r.stdout, re.M)
-    if r.returncode or not rows:
+    found = kernels_in(image, model)
+    if not found:
         note("could not list the image's plugins; radiance will choose the kernels itself")
         return None
-    shared = ("spechub", "libavx", "libgeneric")
-    usable = [n for n, target in rows if "no device code" not in target]
-    own = [n for n, target in rows if n in usable and n not in shared and not target.startswith("host")]
-    if not own:
-        raise Problem("the image %s has no kernels for this card. For an RDNA2 card: %s" % (image, BUILD))
+    usable, own = found
     if "libgfx1030" in own:
         first = "libgfx1030"
     elif "libr2d" in own:
@@ -633,7 +871,7 @@ def pick_kernels(image, model):
         note("this image has upstream's RDNA2 kernels, not the libgfx1030 ones this tool was tested with")
     else:
         return None                  # another kind of card: nothing is known here about its kernels
-    return ",".join([first] + [k for k in shared if k in usable])
+    return ",".join([first] + [k for k in SHARED if k in usable])
 
 
 def port_taken(s):
@@ -778,7 +1016,18 @@ def cmd_use(a):
     finally:
         if was_up:
             print()
-            bring_up(load())
+            try:
+                bring_up(load())
+            except (Problem, KeyboardInterrupt) as e:
+                if not failed and old and image != old["image"] and not switched:
+                    note("restoring " + old["image"])
+                    stop()
+                    save(old)
+                    try:
+                        bring_up(old)
+                    except Problem as again:
+                        raise Problem("%s: %s\n\n%s: %s" % (image, str(e) or "stopped", old["image"], again)) from None
+                raise
     if failed:
         sys.exit(1)
 
@@ -1807,7 +2056,7 @@ def leftovers(s):
     return out
 
 
-def cmd_clear(a):
+def cmd_clean(a):
     """Go through everything that built up, one question each. Whatever is in use stays."""
     s = load()
     can_ask, found = a.yes or sys.stdin.isatty(), leftovers(s)
@@ -1815,7 +2064,7 @@ def cmd_clear(a):
     for what, delete in found:
         print(what)
         if a.yes and what.endswith(AWAY):
-            print("  kept. To delete it, run radiance clear without --yes")
+            print("  kept. To delete it, run radiance clean without --yes")
         elif a.yes or can_ask and ask("  delete it?"):
             try:
                 delete()
@@ -1824,7 +2073,7 @@ def cmd_clear(a):
                 failed = True
                 print("  could not delete it: %s" % e)
     if not found:
-        print("nothing to clear")
+        print("nothing to clean")
     elif not can_ask:
         print("\nnothing was deleted. Run it in a terminal to choose, or add --yes to delete these")
     have = images()
@@ -2149,7 +2398,7 @@ def edit_defaults(s):
     text = ["# The defaults for every model. A value you changed for one model stays as it is.",
             "# Delete a line to go back to its built-in value. Your own comments are not kept."] + \
         layout({section: keys for section, keys in shown.items() if keys})
-    with tempfile.TemporaryDirectory(prefix="radiance-") as folder:      # `clear` finds it after a crash
+    with tempfile.TemporaryDirectory(prefix="radiance-") as folder:      # `clean` finds it after a crash
         path = folder + "/config.yaml"
         with open(path, "w") as f:
             f.write("\n".join(text) + "\n")
@@ -2260,7 +2509,7 @@ def cmd_doctor(a):
     if off:
         rep("BAD", off)
     elif not found:
-        rep("BAD", "no local Docker image called radiance", BUILD)
+        rep("BAD", "no local Docker image called radiance", INSTALL_IMAGE)
     elif s and docker("image", "inspect", s["image"]).returncode:
         rep("BAD", "the Docker image %s is missing" % s["image"], "choose another one: radiance image use")
     else:
@@ -2277,7 +2526,7 @@ def cmd_doctor(a):
             rep("note", "the model is not on an NVMe drive (%s)" % dev.strip(), "move it to your NVMe drive")
     if s and not off:
         old = len(leftovers(s))
-        rep("note" if old else "ok", "%d leftover(s) of this tool" % old, "radiance clear" if old else "")
+        rep("note" if old else "ok", "%d leftover(s) of this tool" % old, "radiance clean" if old else "")
     print("\n%s" % ("%d problem(s) to fix first" % bad[0] if bad[0] else "nothing blocking"))
     sys.exit(1 if bad[0] else 0)
 
@@ -2327,11 +2576,11 @@ _radiance() {
         run)      COMPREPLY=($(compgen -W "-i --image -n --no-think" -- "$cur"));;
         bench)    COMPREPLY=($(compgen -W "-r --runs" -- "$cur"));;
         edit)     COMPREPLY=($(compgen -W "-d --default" -- "$cur"));;
-        clear)    COMPREPLY=($(compgen -W "-y --yes" -- "$cur"));;
+        clean)    COMPREPLY=($(compgen -W "-y --yes" -- "$cur"));;
         connect)  COMPREPLY=($(compgen -W "@APPS@" -- "$cur"));;
         learn)    COMPREPLY=($(compgen -W "-u --undo" -- "$cur"));;
-        image)    if [ "$COMP_CWORD" -eq 2 ]; then COMPREPLY=($(compgen -W "use remove" -- "$cur"))
-                  else COMPREPLY=($(compgen -W "$(radiance _images 2>/dev/null)" -- "$cur")); fi;;
+        image)    if [ "$COMP_CWORD" -eq 2 ]; then COMPREPLY=($(compgen -W "install update use remove" -- "$cur"))
+                  elif [[ ${COMP_WORDS[2]} == use || ${COMP_WORDS[2]} == remove ]]; then COMPREPLY=($(compgen -W "$(radiance _images 2>/dev/null)" -- "$cur")); fi;;
         logs)     COMPREPLY=($(compgen -W "-f --follow -n --tail" -- "$cur"));;
     esac
 }
@@ -2372,8 +2621,12 @@ def parser():
             "for example after moving the monitor cable.")
     q.add_argument("model", nargs="?", metavar="MODEL", help="a file, or part of its name")
     q.add_argument("--docker-image", metavar="NAME", help=argparse.SUPPRESS)      # before 1.12.0; now: image use
-    q = add("image", cmd_image, "List your radiance Docker images, newest first. * marks the one in use. Nothing is downloaded or built.")
+    add("update", cmd_update, "Update the installed CLI and Bash completion from GitHub.")
+    q = add("image", cmd_image, "Manage Docker images. * marks the selected image.")
     c = q.add_subparsers(dest="action", metavar="ACTION")
+    k = c.add_parser("install", help="pull and select a Docker image")
+    k.add_argument("source", nargs="?", default=OFFICIAL, metavar="IMAGE", help="Docker reference (default: " + OFFICIAL + ")")
+    c.add_parser("update", help="pull from the selected image source")
     k = c.add_parser("use", help="switch to another image", description="Switch to another image and measure the card again. "
                      "Your settings stay, and a running server is restarted.")
     k.add_argument("name", nargs="?", metavar="NAME", help="its name or only the tag, such as 2.13.0 (default: the newest)")
@@ -2396,7 +2649,7 @@ def parser():
         "normally do, with no restart or bench in between. Then run this. It keeps the experts that session used most in VRAM, "
         "and restarts the server. It only knows the last session, and stays in use until you run it again or undo it.")
     q.add_argument("-u", "--undo", action="store_true", help="forget what was learned for this model, and restart the server if it runs")
-    q = add("clear", cmd_clear, "Go through the leftovers of this tool and ask before deleting each: settings and counts of models "
+    q = add("clean", cmd_clean, "Go through the leftovers of this tool and ask before deleting each: settings and counts of models "
             "that are gone, temporary folders and stopped containers. Your settings, model files and Docker images stay.")
     q.add_argument("-y", "--yes", action="store_true", help="delete all of it without asking, except the settings of a model whose folder is missing")
     q = add("connect", cmd_connect, "Print the settings another app needs to use the local server, for you to paste. Writes nothing.")

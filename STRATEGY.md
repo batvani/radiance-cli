@@ -44,8 +44,9 @@ Each command does one clear thing, and messages are short and in plain English.
 
 ### Scope
 
-It is not an engine, a downloader, a chat history, a background helper or a server for other devices.
+It can download engine images only when the user runs `image install` or `image update`.
+It is not an engine, a general downloader, a chat history, a background helper or a server for other devices.
 The server is reachable only from the same computer.
 
 A change aligns when it makes radiance easier to use on your own PC and keeps the tool simple.
-A change should be resisted when it saves chats, needs a Python package, leaves files that no command cleans up, opens the server to other devices, downloads models or images, runs in the background to watch the PC, or makes the user do work the tool could do.
+A change should be resisted when it saves chats, needs a Python package, leaves files that no command cleans up, opens the server to other devices, downloads models or pulls images outside those two commands, runs in the background to watch the PC, or makes the user do work the tool could do.

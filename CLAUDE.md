@@ -47,8 +47,15 @@ and push only that tag. Its message becomes the release notes.
 - Nothing goes live unchecked: `check()` gives radiance a separate `candidate.yaml`, `apply()` saves only if it passes.
 - Errors for the user are `raise Problem(...)`, printed by `main()`. `Refused` is a setting that cannot be used,
   `PoolTooSmall` makes `bring_up()` retry.
-- `leftovers()` lists every place where files build up, for `clear` and `doctor`. A feature that leaves something behind
-  adds it there. Nothing in use goes in it, and no Docker images: the user built those, and `image` manages them.
+- `leftovers()` lists every place where files build up, for `clean` and `doctor`. A feature that leaves something behind
+  adds it there. Nothing in use goes in it, and no Docker images: `image` manages those.
+- `image install` and `image update` are the only commands that download an image. `pull_image()` pulls and `add_image()` gives
+  it a `radiance:` name. The registry's name is removed again unless the user had it, or the image would fill the disk unseen.
+  `images.json` has the id and source of each image, the last selected one at the end. It keeps the selected image and
+  two `managed` ones to go back to; names the user made are never deleted.
+- `kernels_in()` refuses an image without kernels for the card, before a running server is stopped. The image's `rad-info`
+  decides; `card_target()` only names the card. If a new image does not start, `cmd_use()` brings the old one back.
+- `update` replaces only `~/.local/bin/radiance`, never a copy of the project, after a checksum and a trial run.
 - `image use` records the newest image as `seen-image`, so `say_newer()` stays quiet after a switch back on purpose.
 - `connect` only prints settings for the user to paste, for every app in `APPS`. It never writes to another app's files
   (decided on purpose). `strata connect APP` is the reference for the formats.
@@ -68,7 +75,7 @@ and push only that tag. Its message becomes the release notes.
 
 - DFlash2 accepts draft depths 1, 3 and 7 only (depth + 1 is a power of two).
 - One speed measurement is noisy: music or a system monitor moved results by about 10%.
-- `tune` (testing speed settings one by one) was removed on request in 1.9.0. `clear` still finds its old `tune.json`.
+- `tune` (testing speed settings one by one) was removed on request in 1.9.0. `clean` still finds its old `tune.json`.
 - 8K prefill steps were much slower than 4K on the 6800 XT.
 - Ctrl+V in `chat` is a readline macro that types `@clip@` and triggers completion. It needs GNU readline;
   Python builds that use libedit get a message instead.

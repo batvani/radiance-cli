@@ -185,7 +185,7 @@ class Server(Case):
         self.assertNotIn("kernels:", self.config())
 
     def test_image_without_kernels(self):
-        self.assertIn("no kernels for this card", self.cli("start", code=1, FAKE_MODE="nocard"))
+        self.assertIn("radiance:test does not work on this card (gfx1030)", self.cli("start", code=1, FAKE_MODE="nocard"))
 
     def test_docker_off(self):
         self.assertIn("Docker is not running", self.cli("start", code=1, FAKE_MODE="down"))
@@ -198,6 +198,151 @@ class Server(Case):
 
 
 class Images(Case):
+    def test_install_before_setup(self):
+        self.env["FAKE_MODE"] = "noimage"
+        shutil.rmtree(self.models)
+        self.assertIn("stilldeadcode/radiance:latest", self.cli("image", "install"))
+        self.assertIn("up to date", self.cli("image", "update"))
+        self.assertFalse(os.path.exists(self.path(".config/radiance/settings.json")))
+        os.makedirs(self.models)
+        self.model("qwen4.rad")
+        self.cli("config")
+        self.assertEqual(self.settings()["image"], "radiance:2.14.0")
+
+    def test_update_history(self):
+        source = "example.org:5000/me/engine:edge"
+        self.cli("image", "install", source)
+        self.assertIn(source, self.cli("image", "update", FAKE_BUILD="2"))
+        self.assertIn("2.14.0-222222222222", self.cli("image"))
+        self.cli("image", "install", FAKE_BUILD="3", FAKE_VERSION="3")
+        self.cli("image", "use", "2.14.0")
+        self.assertIn(source, self.cli("image", "update", FAKE_BUILD="4", FAKE_VERSION="4"))
+        out = self.cli("image")
+        self.assertNotIn("222222222222", out)
+        for tag in ("test", "2.14.0", "3", "4"):
+            self.assertIn("radiance:" + tag, out)
+
+    def test_update_configured_engine(self):
+        self.cli("image", "install", "host:5000/org/engine")
+        self.cli("start")
+        before = self.settings()
+        out = self.cli("image", "update", FAKE_BUILD="2", FAKE_VERSION="2.15")
+        self.assertIn("host:5000/org/engine:latest", out)
+        self.assertEqual(self.settings()["image"], "radiance:2.15")
+        self.assertEqual(self.settings()["models"], before["models"])
+        self.assertIn("running", self.cli("status"))
+        self.cli("image", "use", "2.14.0")
+        self.assertEqual(self.settings()["image"], "radiance:2.14.0")
+        self.assertIn("up to date", self.cli("image", "update"))
+
+    def test_legacy_and_failed_update(self):
+        self.cli("start")
+        before = self.settings()
+        self.assertIn("unknown image source", self.cli("image", "update", code=1))
+        self.assertIn("registry.example/engine:nightly", self.cli("image", "update", FAKE_MODE="legacy pullfail", code=1))
+        self.assertIn("restoring radiance:test", self.cli("image", "update", FAKE_MODE="legacy badstart", code=1))
+        self.assertEqual(self.settings(), before)
+        self.assertIn("running", self.cli("status"))
+        self.assertNotIn("2.14.0", self.cli("image"))
+
+    def tags(self):
+        """The names Docker has beside the ones the fake always shows."""
+        with open(self.dir + "/tags.json") as f:
+            return sorted(json.load(f))
+
+    def test_an_image_for_other_cards_is_refused(self):
+        says = "stilldeadcode/radiance:latest does not work on this card (gfx1030)"
+        self.assertIn(says, self.cli("image", "install", code=1, FAKE_MODE="noimage nocard"))      # before the first setup
+        self.assertEqual(self.tags(), [])                        # the download is gone again
+        self.cli("start")
+        before = self.settings()
+        out = self.cli("image", "install", code=1, FAKE_MODE="nocard")
+        self.assertIn(says, out)
+        self.assertNotIn("restarting", out)                      # the running server was left alone
+        self.assertEqual((self.settings(), self.tags()), (before, []))
+        self.assertIn("running", self.cli("status"))
+
+    def test_the_card_is_checked_without_a_model(self):
+        shutil.rmtree(self.models)
+        self.assertIn("does not work on this card", self.cli("image", "install", code=1, FAKE_MODE="noimage nocard"))
+
+    def test_no_second_name_stays(self):
+        self.cli("config")
+        self.assertIn("Downloading", self.cli("image", "install"))         # Docker's own progress is shown
+        self.assertEqual(self.tags(), ["radiance:2.14.0"])
+        self.cli("image", "update")                              # up to date, and pulled again to know that
+        self.assertEqual(self.tags(), ["radiance:2.14.0"])
+        self.cli("image", "use", "test")
+        self.assertNotIn("stays on disk", self.cli("image", "remove", "2.14.0"))
+        self.assertEqual(self.tags(), [])
+
+    def test_a_name_the_user_had_stays_and_is_told(self):
+        self.cli("config")
+        name = "stilldeadcode/radiance:latest"
+        subprocess.run(["docker", "pull", name], env=self.env, check=True, capture_output=True)
+        self.cli("image", "install")
+        self.assertEqual(self.tags(), ["radiance:2.14.0", name])
+        self.cli("image", "use", "test")
+        self.assertIn("stays on disk, it is also called " + name, self.cli("image", "remove", "2.14.0"))
+        self.assertEqual(self.tags(), [name])
+
+    def test_both_reasons_when_the_old_image_fails_too(self):
+        self.cli("start")
+        out = self.cli("image", "install", code=1, FAKE_MODE="badstart oldbad")
+        self.assertIn("new engine failed", out)
+        self.assertIn("old engine failed", out)
+        self.assertEqual(self.settings()["image"], "radiance:test")
+        self.assertEqual(self.tags(), [])
+
+    def test_an_image_of_something_else_is_refused(self):
+        self.assertIn("is not a radiance image", self.cli("image", "install", "postgres:17", code=1, FAKE_MODE="noimage notradiance"))
+        self.assertEqual(self.tags(), [])
+
+    def ids(self):
+        with open(self.dir + "/tags.json") as f:
+            return {name: iid[7] for name, iid in json.load(f).items()}
+
+    def test_a_refused_image_gives_the_user_s_name_back(self):
+        self.cli("start")
+        subprocess.run(["docker", "pull", "me/eng:edge"], env=self.env, check=True, capture_output=True)
+        for mode in ("nocard", "badstart"):
+            self.cli("image", "install", "me/eng:edge", code=1, FAKE_BUILD="2", FAKE_MODE=mode)
+            self.assertEqual(self.ids(), {"me/eng:edge": "1"})
+        with open(self.dir + "/calls.log") as f:
+            self.assertIn('["rmi", "sha256:%s"]' % ("2" * 64), f.read())       # the refused one does not stay either
+
+    def test_one_build_under_several_names_is_one_image(self):
+        self.cli("start")
+        self.cli("image", "install", "me/eng:latest")
+        for tag in ("2.14.0", "edge"):
+            out = self.cli("image", "install", "me/eng:" + tag)
+            self.assertIn("up to date", out)
+            self.assertNotIn("restarting", out)
+        self.assertEqual(self.tags(), ["radiance:2.14.0"])
+        self.assertIn("pulling me/eng:edge", self.cli("image", "update"))      # the last one named is the source
+
+    def test_lost_sources_are_recorded_again(self):
+        self.cli("image", "install", FAKE_MODE="noimage")
+        self.cli("config", FAKE_MODE="noimage")
+        os.remove(self.path(".config/radiance/images.json"))
+        self.assertIn("unknown image source", self.cli("image", "update", code=1))
+        self.cli("image", "install")
+        self.assertEqual(self.tags(), ["radiance:2.14.0"])
+        self.assertIn("up to date", self.cli("image", "update"))
+
+    def test_remove_never_suggests_deleting_the_image_in_use(self):
+        self.cli("config")
+        self.cli("image", "install")
+        subprocess.run(["docker", "tag", "sha256:" + "1" * 64, "radiance:mine"], env=self.env, check=True)
+        out = self.cli("image", "remove", "mine")
+        self.assertIn("it is the one in use", out)
+        self.assertNotIn("docker rmi", out)
+
+    def test_use_before_setup_says_so(self):
+        self.env["FAKE_MODE"] = "noimage"
+        self.cli("image", "install")
+        self.assertIn("radiance:2.14.0", self.cli("image", "use", "2.14.0"))
+
     def test_list(self):
         self.assertNotIn("*", self.cli("image"))                 # before the first setup
         self.cli("config")
@@ -645,7 +790,7 @@ class Speed(Case):
         self.assertIn("last run: 19 min, 5,200 tokens", out)
         self.assertIn("that is little", out)
         self.assertIn("expert-profile", self.config())
-        self.cli("clear", "--yes")
+        self.cli("clean", "--yes")
         self.assertEqual(len(os.listdir(state)), 2)              # in use, so not a leftover
         self.assertIn("forgot", self.cli("learn", "-u"))
         self.assertEqual(os.listdir(state), [])
@@ -667,7 +812,7 @@ class Terminal(Case):
         return r.stdout + r.stderr
 
 
-class Clear(Terminal):
+class Clean(Terminal):
     def litter(self):
         """One of everything that can build up. Returns what must go and what must stay."""
         self.cli("config")
@@ -697,11 +842,11 @@ class Clear(Terminal):
     def test_yes_deletes_only_leftovers(self):
         gone, stay = self.litter()
         self.assertIn("leftover(s) of this tool", subprocess.run(["radiance", "doctor"], env=self.env, text=True, capture_output=True).stdout)
-        self.assertIn("2 Docker image(s) not in use", self.cli("clear", "--yes"))
+        self.assertIn("2 Docker image(s) not in use", self.cli("clean", "--yes"))
         self.assertEqual([p for p in gone if os.path.exists(p)], [])
         self.assertEqual([p for p in stay if not os.path.exists(p)], [])
         self.assertEqual(self.removed(), ["c0"])                 # never an image
-        self.assertNotIn("gone", self.config() + self.cli("clear"))
+        self.assertNotIn("gone", self.config() + self.cli("clean"))
         self.assertEqual(self.requests(), [])
 
     def test_yes_keeps_settings_of_a_drive_that_is_away(self):
@@ -713,21 +858,21 @@ class Clear(Terminal):
         self.cli("config", "set", "temp=0.3")
         self.cli("use", "35b-test")
         os.rename(drive, drive + "-away")
-        self.assertIn("kept", self.cli("clear", "--yes"))
+        self.assertIn("kept", self.cli("clean", "--yes"))
         os.rename(drive + "-away", drive)
         self.cli("use", drive + "/usb-qwen4.rad")
         self.assertIn("temp: 0.3", self.config())
 
     def test_asks_about_each(self):
         gone, stay = self.litter()
-        self.tty("clear", keys=b"n\ny\n" + b"n\n" * 20)
+        self.tty("clean", keys=b"n\ny\n" + b"n\n" * 20)
         self.assertEqual([os.path.exists(p) for p in gone], [True, True, False, True, True])
         self.assertEqual(self.removed(), [])
 
     def test_nothing_to_clear(self):
         self.cli("config")
         self.env["TMPDIR"] = self.dir
-        self.assertNotIn("settings", self.cli("clear"))
+        self.assertNotIn("settings", self.cli("clean"))
 
 
 class Connect(Case):
@@ -922,7 +1067,7 @@ class Doctor(Case):
         self.assertIn("ok    Docker works and has a radiance image", self.doctor())
         os.remove(self.models + "/qwen4-35b-test.rad")
         out = self.doctor("noimage")
-        self.assertIn("BAD   no local Docker image called radiance\n        fix: Build one", out)
+        self.assertIn("BAD   no local Docker image called radiance\n        fix: Install one", out)
         self.assertIn("BAD   no Qwen4 .rad file", out)
         self.assertIn("BAD   Docker is not running", self.doctor("down"))
         self.assertFalse(os.path.exists(self.path(".config/radiance")))
@@ -942,6 +1087,32 @@ class Doctor(Case):
 
 
 class Install(Case):
+    def test_update(self):
+        self.sh(self.ROOT + "/install.sh")
+        target = self.path(".local/bin/radiance")
+        self.env["RADIANCE_CLI_URL"] = self.release("broken", "wrong")
+        self.assertIn("checksum", self.sh(target, "update", code=1))
+        self.check()
+        self.env["RADIANCE_CLI_URL"] = self.release("good")
+        self.assertIn("up to date", self.sh(target, "update"))
+        with open(target) as f:
+            old = f.read().replace(run_cli.load().VERSION, "0.0.1")
+        with open(target, "w") as f:
+            f.write(old)
+        self.assertIn("updated", self.sh(target, "update"))
+        self.check()
+
+    def test_update_with_a_linked_home(self):
+        self.sh(self.ROOT + "/install.sh")
+        self.env["RADIANCE_CLI_URL"] = self.release("good")
+        os.symlink(self.home, self.dir + "/link")
+        self.env["HOME"] = self.dir + "/link"                    # /home is a link on some systems
+        target = self.dir + "/link/.local/bin/radiance"
+        self.assertIn("up to date", self.sh(target, "update"))
+        os.remove(target)
+        os.symlink(self.ROOT + "/radiance", target)              # a link to a copy of the project is not an installation
+        self.assertIn("run the installed command", self.sh(target, "update", code=1))
+
     ROOT = os.path.dirname(HERE)
 
     def sh(self, *cmd, code=0, **kw):
